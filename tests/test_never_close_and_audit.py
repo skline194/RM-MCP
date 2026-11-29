@@ -35,6 +35,9 @@ STATUSES = [
     {"ServiceManagerStatusID": 5, "Name": "Close Pending"},
     {"ServiceManagerStatusID": 6, "Name": "VOID"},
     {"ServiceManagerStatusID": 7, "Name": "Ready to Bill"},
+    {"ServiceManagerStatusID": 8, "Name": "Completed"},
+    {"ServiceManagerStatusID": 9, "Name": "work complete - awaiting invoice"},
+    {"ServiceManagerStatusID": 10, "Name": "Ready to Bill (Completed)"},
 ]
 
 
@@ -137,7 +140,7 @@ class CloseGuardPolicyTests(unittest.TestCase):
 
     def test_status_names_that_read_closed(self) -> None:
         names = {r["ServiceManagerStatusID"]: r["Name"] for r in STATUSES}
-        for sid in (3, 4, 5, 6):
+        for sid in (3, 4, 5, 6, 8, 9, 10):
             with self.subTest(sid=sid):
                 self.assertIsNotNone(status_close_reason(sid, names))
         for sid in (1, 2, 7):
@@ -189,7 +192,7 @@ class NeverCloseToolTests(_ToolHarness):
 
     def test_closed_status_is_refused_before_any_write(self) -> None:
         self.use_statuses()
-        for sid in (3, 4, 5, 6):
+        for sid in (3, 4, 5, 6, 8, 9, 10):
             for dry in (True, False):
                 with self.subTest(sid=sid, dry=dry):
                     self.clear_calls()
@@ -212,6 +215,24 @@ class NeverCloseToolTests(_ToolHarness):
         body = self.write_calls()[0]["kwargs"]["json"]
         self.assertEqual(body["StatusID"], 2)
         self.assertFalse([k for k in body if "clos" in k.lower()])
+
+    def test_completed_status_message_says_only_a_human_completes(self) -> None:
+        self.use_statuses()
+        raw = json.loads(self.server.rm_update_work_order(work_order_id=42, status_id=8, dry_run=True))
+        self.assertFalse(raw["ok"], raw)
+        msg = raw["error"]["message"]
+        self.assertIn("'Completed'", msg)
+        self.assertIn("only a human", msg)
+        self.assertIn("billing", msg)
+
+    def test_ready_to_bill_and_self_approval_allowed(self) -> None:
+        self.use_statuses()
+        raw = json.loads(self.server.rm_update_work_order(
+            work_order_id=42, status_id=7, dry_run=False,
+            approved_by="pat", requested_by="pat", idempotency_key="rtb-self",
+        ))
+        self.assertTrue(raw["ok"], raw)
+        self.assertEqual(self.write_calls()[0]["kwargs"]["json"]["StatusID"], 7)
 
     def test_status_lookup_failure_fails_closed(self) -> None:
         server_module._wo_status_cache = None  # fake returns [] for statuses

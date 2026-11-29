@@ -22,7 +22,7 @@ The check is deliberately strict (fail closed):
 - ServiceManagerProjects writes are refused (a project write can carry its
   issues and their close state)
 - setting a work order to a status whose name reads as closed/cancelled/void
-  is refused by the update tool (see status_close_reason)
+  (or completed) is refused by the update tool (see status_close_reason)
 """
 
 from __future__ import annotations
@@ -42,9 +42,9 @@ CLOSE_BLOCK_MESSAGE = (
 
 _CLOSE_TEXT = re.compile(r"clos", re.IGNORECASE)
 
-# Status names that mean the ticket is finished/closed. Statuses are labels in
+# Status names that mean the ticket is finished/completed/closed (Steve 2026-11-29). Statuses are labels in
 # RM, but staff and reports read them, so a "Closed" status is treated as a close.
-CLOSED_STATUS_NAME = re.compile(r"clos|cancel|void", re.IGNORECASE)
+CLOSED_STATUS_NAME = re.compile(r"clos|cancel|void|complet", re.IGNORECASE)
 
 # Only these ServiceManagerIssues write shapes are known-good and safe:
 #   POST /ServiceManagerIssues                      create / upsert (allowlisted fields)
@@ -214,5 +214,8 @@ def status_close_reason(status_id: int | None, statuses: dict[int, str] | None) 
     if name is None:
         return _blocked(f"StatusID {sid} is not a known work order status")
     if CLOSED_STATUS_NAME.search(str(name)):
-        return _blocked(f"StatusID {sid} ({name!r}) is a closed/cancelled status")
+        return _blocked(
+            f"StatusID {sid} ({name!r}) is a completed/closed/cancelled status; only a human "
+            "moves a work order to completed or closed, so billing is not skipped"
+        )
     return None
