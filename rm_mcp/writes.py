@@ -2,9 +2,11 @@
 
 Phase B contract:
 - dry_run=True by default at tool layer
-- live writes require approved_by
+- live writes require approved_by AND requested_by (who asked, who approved;
+  any member of the KP Slack channel may approve, enforced by the agent side)
 - allowlisted UDF field IDs only
-- no deletes, no work-order close (IsClosed/CloseDate), no unlink
+- no deletes, no unlink, and NEVER a work-order / service-issue close
+  (close_guard: only a human closes a WO, after billing)
 - audit every attempt to a durable log (RM_WRITE_AUDIT_LOG, else
   ~/.local/share/rm-mcp/write_audit.jsonl). A live write is refused when
   that record cannot be persisted before the request is sent.
@@ -31,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from .client import RMClient
+from .close_guard import write_close_block_reason
 
 log = logging.getLogger("rm-mcp.writes")
 
@@ -322,6 +325,16 @@ def policy_block_reason(request_plan: list[dict[str, Any]]) -> str | None:
             leaked = sorted(_CLOSE_FIELDS.intersection(obj))
             if leaked:
                 return "work order close is not allowed (" + ", ".join(leaked) + ")"
+        multipart = step.get("multipart") if isinstance(step.get("multipart"), dict) else {}
+        close_reason = write_close_block_reason(
+            method or "POST",
+            path,
+            json_body=step.get("json_body"),
+            data=multipart.get("data_fields"),
+            params=step.get("params"),
+        )
+        if close_reason:
+            return close_reason
         if "UserDefinedValues" in path:
             body = step.get("json_body")
             fid = body.get("UserDefinedFieldID") if isinstance(body, dict) else None
@@ -334,6 +347,8 @@ def policy_block_reason(request_plan: list[dict[str, Any]]) -> str | None:
 
 
 def classify_write_error(exc: Exception) -> dict[str, Any]:
+    if getattr(exc, "code", None) == "close_not_allowed":
+        return {"code": "close_not_allowed", "status": None, "message": str(exc)[:600], "body": ""}
     status = getattr(exc, "status", None)
     body = getattr(exc, "body", None) or str(exc)
     msg = str(exc)
@@ -1920,6 +1935,89 @@ def _audit_failure_result(
     return result
 
 
+def _utc_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+_TARGET_PATH = re.compile(r"/([A-Za-z]+)/(\d+)(?:/|$)")
+
+
+def target_ids_from(meta: dict[str, Any] | None, request_plan: list[dict[str, Any]]) -> dict[str, Any]:
+    """Record IDs a write touches: *_id / *_ids from meta plus /Resource/{id} path parts."""
+    out: dict[str, Any] = {}
+    for key, value in (meta or {}).items():
+        k = str(key)
+        if (k.endswith("_id") or k.endswith("_ids")) and value not in (None, [], ""):
+            out[k] = value
+    paths: list[str] = []
+    for step in request_plan or []:
+        m = _TARGET_PATH.search(str(step.get("path") or ""))
+        if m:
+            paths.append(f"{m.group(1)}/{m.group(2)}")
+        body = step.get("json_body")
+        if isinstance(body, dict) and body.get("ServiceManagerIssueID") is not None:
+            out.setdefault("work_order_id", body.get("ServiceManagerIssueID"))
+    if paths:
+        out["paths"] = sorted(set(paths))
+    return out
+
+
+def attribution_text(requested_by: str | None, approved_by: str | None, agent: str = "Lucy") -> str:
+    """Short line written onto the RM record itself for live writes."""
+    req = (requested_by or "").strip() or "unknown"
+    appr = (approved_by or "").strip() or "unknown"
+    return f"Via {agent}: requested by {req}, approved by {appr}"
+
+
+def attribution_enabled() -> bool:
+    return os.environ.get("RM_ATTRIBUTION_NOTES", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def add_attribution(
+    plan: list[dict[str, Any]],
+    *,
+    requested_by: str | None,
+    approved_by: str | None,
+    text_fields: tuple[str, ...] = (),
+    note_entity: str | None = None,
+    note_parent_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Put 'Via Lucy: requested by X, approved by Y' on the RM record itself.
+
+    - text_fields: append the line to these fields of the first step's body
+      (used where the write already carries free text: new WO description,
+      note text, task description)
+    - note_entity/note_parent_id: add one extra history-note step on that
+      record (used for updates/links that have no free-text field)
+
+    Off when RM_ATTRIBUTION_NOTES=0. Agent label from RM_ATTRIBUTION_AGENT.
+    """
+    if not attribution_enabled() or not plan:
+        return plan
+    agent = os.environ.get("RM_ATTRIBUTION_AGENT", "").strip() or "Lucy"
+    line = attribution_text(requested_by, approved_by, agent=agent)
+    out = [dict(step) for step in plan]
+    if text_fields:
+        body = out[0].get("json_body")
+        if isinstance(body, dict):
+            body = dict(body)
+            for field_name in text_fields:
+                if field_name in body:
+                    current = str(body.get(field_name) or "").rstrip()
+                    body[field_name] = f"{current}\n\n{line}" if current else line
+            out[0]["json_body"] = body
+    if note_entity and note_parent_id is not None:
+        out.extend(
+            build_add_note_plan(
+                entity_type=note_entity,
+                parent_id=int(note_parent_id),
+                note=line,
+                name=line[:80],
+            )
+        )
+    return out
+
+
 def guarded_write(
     client: RMClient,
     *,
@@ -1931,6 +2029,7 @@ def guarded_write(
     request_plan: list[dict[str, Any]],
     meta: dict[str, Any] | None = None,
     idempotency_enforced: bool = False,
+    requested_by: str | None = None,
 ) -> dict[str, Any]:
     """Run one guarded write.
 
@@ -1950,6 +2049,10 @@ def guarded_write(
         "idempotency_enforced": enforced,
         "reason": reason,
         "approved_by": approved_by,
+        "requested_by": requested_by,
+        "tool": action if str(action).startswith("rm_") else f"rm_{action}",
+        "ts_iso": _utc_iso(),
+        "target_ids": target_ids_from(meta, request_plan),
         "meta": meta or {},
         "request_plan": request_plan,
     }
@@ -2017,9 +2120,37 @@ def guarded_write(
         except AuditLogError as exc:
             audit_error = str(exc)
             log.error("could not audit approval rejection: %s", exc)
-        error: dict[str, Any] = {
+        error = {
             "code": "approval_required",
             "message": "Live writes require approved_by when dry_run=false",
+        }
+        if audit_error:
+            error["audit_error"] = audit_error
+        return {
+            "ok": False,
+            "dry_run": False,
+            "error": error,
+            "would_send": request_plan,
+            "audit_id": audit_id,
+        }
+
+    if not (requested_by or "").strip():
+        audit_error = None
+        try:
+            _audit({
+                **base_event,
+                "result": "rejected_missing_requester",
+                "idempotency_enforced": False,
+            })
+        except AuditLogError as exc:
+            audit_error = str(exc)
+            log.error("could not audit requester rejection: %s", exc)
+        error = {
+            "code": "requester_required",
+            "message": (
+                "Live writes require requested_by (the person who asked for the change) "
+                "as well as approved_by when dry_run=false"
+            ),
         }
         if audit_error:
             error["audit_error"] = audit_error
