@@ -20,7 +20,12 @@ from rm_mcp.close_guard import (
     write_close_block_reason,
 )
 
-import tests.test_write_guardrails as base  # module import: do not re-collect its tests
+# Module import (not a class import) so its tests are not collected twice.
+# Works under pytest from the repo root and under `unittest discover -s tests`.
+try:
+    import tests.test_write_guardrails as base
+except ImportError:  # pragma: no cover - unittest discover puts tests/ on sys.path
+    import test_write_guardrails as base  # type: ignore[no-redef]
 
 BASE = base.BASE
 FakeResponse = base.FakeResponse
