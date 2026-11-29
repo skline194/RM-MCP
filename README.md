@@ -121,6 +121,9 @@ rm_mcp/catalog/
   write_matrix.json   # live write capability matrix
 ```
 
+## Remote mode (Streamable HTTP)
+stdio is the default and unchanged. `RM_MCP_TRANSPORT=streamable-http` serves stateless JSON Streamable HTTP on `127.0.0.1:8790/mcp`, behind a Cloudflare Access JWT check, with `GET /healthz`. Financial and local-file tools are withheld, and each tool call has an 85 s deadline. See [docs/remote-deploy.md](docs/remote-deploy.md).
+
 ## Run manually
 ```bash
 cd ~/.openclaw/workspace/rm-mcp
