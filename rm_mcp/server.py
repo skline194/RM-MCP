@@ -1,4 +1,8 @@
-"""Thin Rent Manager MCP server (stdio) — Phase A reads + Phase B guarded writes."""
+"""Thin Rent Manager MCP server — Phase A reads + Phase B guarded writes.
+
+stdio by default. RM_MCP_TRANSPORT=streamable-http runs the remote mode in
+remote.py (Cloudflare Access auth, financial and local-file tools withheld).
+"""
 
 from __future__ import annotations
 
@@ -4733,7 +4737,13 @@ def rm_run_report(
 
 
 def main() -> None:
-    mcp.run(transport="stdio")
+    from .remote import STDIO, get_transport, run_http
+
+    transport = get_transport()
+    if transport == STDIO:
+        mcp.run(transport="stdio")
+        return
+    run_http(mcp)
 
 
 if __name__ == "__main__":

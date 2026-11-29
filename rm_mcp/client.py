@@ -49,6 +49,57 @@ def _lock_path() -> Path:
     return TOKEN_CACHE_PATH.with_name(TOKEN_CACHE_PATH.name + ".lock")
 
 
+# Rent Manager allows 10 AuthorizeUser logins a day. This process-shared budget
+# (a counter beside the token cache, updated under the cache lock) refuses a
+# login before it is sent once the day's budget is used, leaving headroom for
+# other clients and manual work. Days are UTC dates.
+DEFAULT_MAX_LOGINS_PER_DAY = 8
+
+
+def _login_budget_path() -> Path:
+    return TOKEN_CACHE_PATH.with_name(TOKEN_CACHE_PATH.name + ".logins.json")
+
+
+def _max_logins_per_day() -> int:
+    raw = os.environ.get("RM_MAX_LOGINS_PER_DAY", "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_MAX_LOGINS_PER_DAY
+    except ValueError:
+        value = DEFAULT_MAX_LOGINS_PER_DAY
+    return max(0, min(value, 10))
+
+
+def _claim_login_slot() -> int:
+    """Count one login attempt for today. Caller holds the cache lock.
+
+    Raises RMAuthError, without contacting Rent Manager, when today's budget is used.
+    """
+    today = datetime.now(timezone.utc).date().isoformat()
+    path = _login_budget_path()
+    count = 0
+    try:
+        data = json.loads(path.read_text())
+        if isinstance(data, dict) and data.get("date") == today:
+            count = int(data.get("count") or 0)
+    except (OSError, ValueError):
+        count = 0
+    limit = _max_logins_per_day()
+    if count >= limit:
+        raise RMAuthError(
+            f"Local RM login budget used ({count}/{limit} today, UTC). Not calling AuthorizeUser; "
+            "Rent Manager allows 10 logins a day. Raise RM_MAX_LOGINS_PER_DAY only if you are sure."
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"date": today, "count": count + 1}))
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+    return count + 1
+
+
 @contextmanager
 def _exclusive_cache_lock() -> Iterator[None]:
     """Hold the shared token lock across a cache re-read and at most one login.
@@ -290,6 +341,7 @@ class RMClient:
 
     def _mint_token(self) -> str:
         """POST /Authentication/AuthorizeUser a single time. Caller holds the lock."""
+        _claim_login_slot()
         payload = {
             # RM expects UserName (camel N), not Username
             "UserName": self.creds["username"],
