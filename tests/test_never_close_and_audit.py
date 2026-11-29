@@ -43,6 +43,10 @@ STATUSES = [
     {"ServiceManagerStatusID": 8, "Name": "Completed"},
     {"ServiceManagerStatusID": 9, "Name": "work complete - awaiting invoice"},
     {"ServiceManagerStatusID": 10, "Name": "Ready to Bill (Completed)"},
+    {"ServiceManagerStatusID": 11, "Name": "Resolved/Profit"},
+    {"ServiceManagerStatusID": 12, "Name": "Unresolved"},
+    {"ServiceManagerStatusID": 13, "Name": "resolved"},
+    {"ServiceManagerStatusID": 14, "Name": "Profit Review"},
 ]
 
 
@@ -145,10 +149,10 @@ class CloseGuardPolicyTests(unittest.TestCase):
 
     def test_status_names_that_read_closed(self) -> None:
         names = {r["ServiceManagerStatusID"]: r["Name"] for r in STATUSES}
-        for sid in (3, 4, 5, 6, 8, 9, 10):
+        for sid in (3, 4, 5, 6, 8, 9, 10, 11, 13, 14):
             with self.subTest(sid=sid):
                 self.assertIsNotNone(status_close_reason(sid, names))
-        for sid in (1, 2, 7):
+        for sid in (1, 2, 7, 12):
             self.assertIsNone(status_close_reason(sid, names))
         self.assertIsNotNone(status_close_reason(99, names))  # unknown: fail closed
         self.assertIsNotNone(status_close_reason(2, {}))  # no lookup: fail closed
@@ -197,7 +201,7 @@ class NeverCloseToolTests(_ToolHarness):
 
     def test_closed_status_is_refused_before_any_write(self) -> None:
         self.use_statuses()
-        for sid in (3, 4, 5, 6, 8, 9, 10):
+        for sid in (3, 4, 5, 6, 8, 9, 10, 11, 13, 14):
             for dry in (True, False):
                 with self.subTest(sid=sid, dry=dry):
                     self.clear_calls()
@@ -229,6 +233,24 @@ class NeverCloseToolTests(_ToolHarness):
         self.assertIn("'Completed'", msg)
         self.assertIn("only a human", msg)
         self.assertIn("billing", msg)
+
+    def test_post_billing_status_message(self) -> None:
+        self.use_statuses()
+        raw = json.loads(self.server.rm_update_work_order(work_order_id=42, status_id=11, dry_run=True))
+        self.assertFalse(raw["ok"], raw)
+        msg = raw["error"]["message"]
+        self.assertIn("'Resolved/Profit'", msg)
+        self.assertIn("only a human sets post-billing statuses", msg)
+        self.assertEqual(self.write_calls(), [])
+
+    def test_unresolved_is_not_over_blocked(self) -> None:
+        self.use_statuses()
+        raw = json.loads(self.server.rm_update_work_order(
+            work_order_id=42, status_id=12, dry_run=False,
+            approved_by="pat", requested_by="pat", idempotency_key="unresolved-ok",
+        ))
+        self.assertTrue(raw["ok"], raw)
+        self.assertEqual(self.write_calls()[0]["kwargs"]["json"]["StatusID"], 12)
 
     def test_ready_to_bill_and_self_approval_allowed(self) -> None:
         self.use_statuses()

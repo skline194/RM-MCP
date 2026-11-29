@@ -1838,7 +1838,8 @@ def rm_update_work_order(
     only a human closes a WO, after billing. Work orders are processed into
     bills; a ticket closed before billing can leave work unbilled = lost revenue.
     status_id may not be a status whose name contains complete/closed/cancel/void
-    (only a human moves a WO to completed/closed). Ready to Bill is allowed.
+    (only a human moves a WO to completed/closed), nor a post-billing status
+    (Resolved/Profit). Unresolved and Ready to Bill are allowed.
     Linking unit/property/tenant via upsert is also unproven on this account.
 
     DEFAULT dry_run=true. Live requires approved_by AND requested_by (who asked; any KP Slack channel member may approve). Live writes add 'Via Lucy: requested by X, approved by Y' to the RM record.

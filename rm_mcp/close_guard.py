@@ -46,6 +46,11 @@ _CLOSE_TEXT = re.compile(r"clos", re.IGNORECASE)
 # RM, but staff and reports read them, so a "Closed" status is treated as a close.
 CLOSED_STATUS_NAME = re.compile(r"clos|cancel|void|complet", re.IGNORECASE)
 
+# Post-billing statuses (Steve 2026-11-29): KP sets "Resolved/Profit" only after
+# billing/pricing, so a bot must never set it. "resolved" is matched as a whole
+# word so "Unresolved" stays allowed.
+POST_BILLING_STATUS_NAME = re.compile(r"\bresolved\b|profit", re.IGNORECASE)
+
 # Only these ServiceManagerIssues write shapes are known-good and safe:
 #   POST /ServiceManagerIssues                      create / upsert (allowlisted fields)
 #   POST /ServiceManagerIssues/{id}/History         history note
@@ -213,6 +218,11 @@ def status_close_reason(status_id: int | None, statuses: dict[int, str] | None) 
     name = statuses.get(sid)
     if name is None:
         return _blocked(f"StatusID {sid} is not a known work order status")
+    if POST_BILLING_STATUS_NAME.search(str(name)):
+        return _blocked(
+            f"StatusID {sid} ({name!r}) is a post-billing status; only a human sets "
+            "post-billing statuses, after the work is billed and priced"
+        )
     if CLOSED_STATUS_NAME.search(str(name)):
         return _blocked(
             f"StatusID {sid} ({name!r}) is a completed/closed/cancelled status; only a human "
