@@ -43,8 +43,10 @@ from .normalize import (
     normalize_vendor,
     normalize_work_order,
 )
+from .close_guard import CloseBlockedError, status_close_reason
 from .writes import (
     ALLOWLISTED_UDF_FIELD_IDS,
+    add_attribution,
     NOTE_ENTITY_TYPES,
     build_add_note_plan,
     build_attach_bill_file_plan,
@@ -84,7 +86,9 @@ mcp = MCPServer(
         "People search, owners, contact history, receivables, recurring charges, and the rent roll are read-only. "
         "Prospect search, lease expirations, the renewal pipeline, appointments, tasks, and report runs are read-only GETs. "
         "Vacancy outlook and the delinquency summary are read-only GETs. "
-        "Reads are primary. Phase B write tools default to dry_run=true; live writes require approved_by."
+        "Reads are primary. Phase B write tools default to dry_run=true; live writes require approved_by and requested_by. "
+        "NEVER close a work order / service ticket: only a human closes one, after billing (closing early can leave work unbilled). "
+        "Close requests are refused in code."
     ),
 )
 
@@ -1630,6 +1634,7 @@ def rm_add_note(
     idempotency_key: str = "",
     reason: str = "",
     approved_by: str | None = None,
+    requested_by: str | None = None,
 ) -> str:
     """Add a note.
 
@@ -1645,7 +1650,7 @@ def rm_add_note(
     history_category_id / history_date are optional (required only if system
     preference RequireCategoryForHistoryNotes is on).
 
-    DEFAULT dry_run=true. Live requires approved_by.
+    DEFAULT dry_run=true. Live requires approved_by AND requested_by (who asked; any KP Slack channel member may approve). Live writes add 'Via Lucy: requested by X, approved by Y' to the RM record.
     Note entity_type requires a Name (auto from note text if omitted).
     """
     try:
@@ -1669,13 +1674,17 @@ def rm_add_note(
             history_category_id=history_category_id,
             history_date=(history_date or None),
         )
+        plan = add_attribution(
+            plan, requested_by=requested_by, approved_by=approved_by,
+            text_fields=("Note", "Description"),
+        )
         result = guarded_write(
             client(),
             action="add_note",
             dry_run=bool(dry_run),
             idempotency_key=key, idempotency_enforced=enforce_key,
             reason=reason or "agent note",
-            approved_by=approved_by,
+            approved_by=approved_by, requested_by=requested_by,
             request_plan=plan,
             meta={
                 "entity_type": et,
@@ -1701,10 +1710,11 @@ def rm_update_unit_udf(
     idempotency_key: str = "",
     reason: str = "",
     approved_by: str | None = None,
+    requested_by: str | None = None,
 ) -> str:
     """Update unit UDF. Allowlisted field_ids: 710, 731, 732.
 
-    DEFAULT dry_run=true. Live requires approved_by.
+    DEFAULT dry_run=true. Live requires approved_by AND requested_by (who asked; any KP Slack channel member may approve). Live writes add 'Via Lucy: requested by X, approved by Y' to the RM record.
     Yes/No UDFs (710/731) normalize to Yes/No.
     """
     try:
@@ -1719,13 +1729,17 @@ def rm_update_unit_udf(
         key, enforce_key = _idempotency(
             idempotency_key, f"udf-{uid}-{fid}-{norm_val}"
         )
+        plan = add_attribution(
+            plan, requested_by=requested_by, approved_by=approved_by,
+            note_entity="Unit", note_parent_id=uid,
+        )
         result = guarded_write(
             client(),
             action="update_unit_udf",
             dry_run=bool(dry_run),
             idempotency_key=key, idempotency_enforced=enforce_key,
             reason=reason or "unit udf update",
-            approved_by=approved_by,
+            approved_by=approved_by, requested_by=requested_by,
             request_plan=plan,
             meta={"unit_id": uid, "field_id": fid, "value": norm_val},
         )
@@ -1747,10 +1761,11 @@ def rm_create_work_order(
     idempotency_key: str = "",
     reason: str = "",
     approved_by: str | None = None,
+    requested_by: str | None = None,
 ) -> str:
     """Create a Service Manager work order.
 
-    DEFAULT dry_run=true. Live requires approved_by.
+    DEFAULT dry_run=true. Live requires approved_by AND requested_by (who asked; any KP Slack channel member may approve). Live writes add 'Via Lucy: requested by X, approved by Y' to the RM record.
     """
     try:
         ttl = (title or "").strip()
@@ -1763,6 +1778,10 @@ def rm_create_work_order(
             unit_id=unit_id,
             tenant_id=tenant_id,
         )
+        plan = add_attribution(
+            plan, requested_by=requested_by, approved_by=approved_by,
+            text_fields=("Description",),
+        )
         key, enforce_key = _idempotency(
             idempotency_key,
             f"wo-{abs(hash(ttl + str(unit_id) + str(property_id))) % 10000000}",
@@ -1773,7 +1792,7 @@ def rm_create_work_order(
             dry_run=bool(dry_run),
             idempotency_key=key, idempotency_enforced=enforce_key,
             reason=reason or "create work order",
-            approved_by=approved_by,
+            approved_by=approved_by, requested_by=requested_by,
             request_plan=plan,
             meta={
                 "property_id": property_id,
@@ -1803,6 +1822,7 @@ def rm_update_work_order(
     idempotency_key: str = "",
     reason: str = "",
     approved_by: str | None = None,
+    requested_by: str | None = None,
 ) -> str:
     """Update an existing Service Manager work order.
 
@@ -1814,10 +1834,14 @@ def rm_update_work_order(
       title, description, resolution, customer_description, note_text,
       status_id, assigned_to_user_id
 
-    Close/IsClosed is a HARD NO-GO for agents (Steve 2026-09-21: WOs are billable; premature close costs real money). Do not implement.
+    NEVER CLOSES A WORK ORDER. Closing is hard-blocked in code (close_guard):
+    only a human closes a WO, after billing. Work orders are processed into
+    bills; a ticket closed before billing can leave work unbilled = lost revenue.
+    status_id may not be a status whose name contains complete/closed/cancel/void
+    (only a human moves a WO to completed/closed). Ready to Bill is allowed.
     Linking unit/property/tenant via upsert is also unproven on this account.
 
-    DEFAULT dry_run=true. Live requires approved_by.
+    DEFAULT dry_run=true. Live requires approved_by AND requested_by (who asked; any KP Slack channel member may approve). Live writes add 'Via Lucy: requested by X, approved by Y' to the RM record.
     """
     try:
         wid = int(work_order_id)
@@ -1842,6 +1866,18 @@ def rm_update_work_order(
         if not isinstance(raw, dict) or raw.get("ServiceManagerIssueID") is None:
             return _err(ValueError(f"work order {wid} not found"))
 
+        current_status = raw.get("StatusID")
+        if current_status is None and isinstance(raw.get("Status"), dict):
+            current_status = raw["Status"].get("ServiceManagerStatusID")
+        if status_id is not None and (current_status is None or int(status_id) != int(current_status)):
+            try:
+                statuses, _, _ = _wo_lookups()
+            except Exception:  # noqa: BLE001 - fail closed below
+                statuses = None
+            reason_closed = status_close_reason(int(status_id), statuses)
+            if reason_closed:
+                return _err(CloseBlockedError(reason_closed))
+
         plan = build_update_work_order_plan(
             work_order_id=wid,
             current=raw,
@@ -1857,13 +1893,17 @@ def rm_update_work_order(
             idempotency_key,
             f"wo-upd-{wid}-{abs(hash(str(plan[0]['json_body']))) % 10000000}",
         )
+        plan = add_attribution(
+            plan, requested_by=requested_by, approved_by=approved_by,
+            note_entity="ServiceManagerIssue", note_parent_id=wid,
+        )
         result = guarded_write(
             client(),
             action="update_work_order",
             dry_run=bool(dry_run),
             idempotency_key=key, idempotency_enforced=enforce_key,
             reason=reason or "update work order",
-            approved_by=approved_by,
+            approved_by=approved_by, requested_by=requested_by,
             request_plan=plan,
             meta={"work_order_id": wid, "fields": {k: v for k, v in provided.items() if v is not None}},
         )
@@ -1887,6 +1927,7 @@ def rm_link_work_order(
     idempotency_key: str = "",
     reason: str = "",
     approved_by: str | None = None,
+    requested_by: str | None = None,
 ) -> str:
     """Link unit/property/tenant onto an existing work order.
 
@@ -1900,7 +1941,7 @@ def rm_link_work_order(
     Accepts either list args (unit_ids/property_ids/tenant_ids) or singular
     unit_id/property_id/tenant_id convenience fields.
 
-    DEFAULT dry_run=true. Live requires approved_by.
+    DEFAULT dry_run=true. Live requires approved_by AND requested_by (who asked; any KP Slack channel member may approve). Live writes add 'Via Lucy: requested by X, approved by Y' to the RM record.
     """
     try:
         wid = int(work_order_id)
@@ -1944,13 +1985,17 @@ def rm_link_work_order(
             idempotency_key,
             f"wo-link-{wid}-{abs(hash(str(plan))) % 10000000}",
         )
+        plan = add_attribution(
+            plan, requested_by=requested_by, approved_by=approved_by,
+            note_entity="ServiceManagerIssue", note_parent_id=wid,
+        )
         result = guarded_write(
             client(),
             action="link_work_order",
             dry_run=bool(dry_run),
             idempotency_key=key, idempotency_enforced=enforce_key,
             reason=reason or "link work order entities",
-            approved_by=approved_by,
+            approved_by=approved_by, requested_by=requested_by,
             request_plan=plan,
             meta={
                 "work_order_id": wid,
@@ -1991,10 +2036,11 @@ def rm_create_task(
     idempotency_key: str = "",
     reason: str = "",
     approved_by: str | None = None,
+    requested_by: str | None = None,
 ) -> str:
     """Create an RM Task.
 
-    DEFAULT dry_run=true. Live requires approved_by.
+    DEFAULT dry_run=true. Live requires approved_by AND requested_by (who asked; any KP Slack channel member may approve). Live writes add 'Via Lucy: requested by X, approved by Y' to the RM record.
     RM requires Subject (not Title).
     """
     try:
@@ -2008,6 +2054,10 @@ def rm_create_task(
             property_id=property_id,
             unit_id=unit_id,
         )
+        plan = add_attribution(
+            plan, requested_by=requested_by, approved_by=approved_by,
+            text_fields=("Description",),
+        )
         key, enforce_key = _idempotency(
             idempotency_key, f"task-{abs(hash(subj)) % 10000000}"
         )
@@ -2017,7 +2067,7 @@ def rm_create_task(
             dry_run=bool(dry_run),
             idempotency_key=key, idempotency_enforced=enforce_key,
             reason=reason or "create task",
-            approved_by=approved_by,
+            approved_by=approved_by, requested_by=requested_by,
             request_plan=plan,
             meta={
                 "subject": subj,
@@ -2044,6 +2094,7 @@ def rm_upload_unit_image(
     idempotency_key: str = "",
     reason: str = "",
     approved_by: str | None = None,
+    requested_by: str | None = None,
 ) -> str:
     """Upload an image to a Unit gallery (NOT a work-order attachment).
 
@@ -2054,7 +2105,7 @@ def rm_upload_unit_image(
     This is unit marketing/gallery imagery. For maintenance WO photos use
     rm_attach_work_order_photo or rm_upload_history_attachment.
 
-    DEFAULT dry_run=true. Live requires approved_by.
+    DEFAULT dry_run=true. Live requires approved_by AND requested_by (who asked; any KP Slack channel member may approve). Live writes add 'Via Lucy: requested by X, approved by Y' to the RM record.
     file_path must be a readable local path on the MCP host.
     """
     try:
@@ -2086,7 +2137,7 @@ def rm_upload_unit_image(
             dry_run=bool(dry_run),
             idempotency_key=key, idempotency_enforced=enforce_key,
             reason=reason or "upload unit image",
-            approved_by=approved_by,
+            approved_by=approved_by, requested_by=requested_by,
             request_plan=plan,
             meta={
                 "unit_id": uid,
@@ -2113,6 +2164,7 @@ def rm_upload_history_attachment(
     idempotency_key: str = "",
     reason: str = "",
     approved_by: str | None = None,
+    requested_by: str | None = None,
 ) -> str:
     """Attach a file to an existing History note.
 
@@ -2124,7 +2176,7 @@ def rm_upload_history_attachment(
     rm_add_note on a work order). For one-shot WO photos prefer
     rm_attach_work_order_photo.
 
-    DEFAULT dry_run=true. Live requires approved_by.
+    DEFAULT dry_run=true. Live requires approved_by AND requested_by (who asked; any KP Slack channel member may approve). Live writes add 'Via Lucy: requested by X, approved by Y' to the RM record.
     """
     try:
         hid = int(history_id)
@@ -2149,7 +2201,7 @@ def rm_upload_history_attachment(
             dry_run=bool(dry_run),
             idempotency_key=key, idempotency_enforced=enforce_key,
             reason=reason or "upload history attachment",
-            approved_by=approved_by,
+            approved_by=approved_by, requested_by=requested_by,
             request_plan=plan,
             meta={
                 "history_id": hid,
@@ -2179,6 +2231,7 @@ def rm_attach_vendor_file(
     idempotency_key: str = "",
     reason: str = "",
     approved_by: str | None = None,
+    requested_by: str | None = None,
 ) -> str:
     """Attach a PDF/file to a vendor via HistoryNotes (no direct vendor docs API).
 
@@ -2190,7 +2243,7 @@ def rm_attach_vendor_file(
       - POST /Vendors/{id}/History is 405 — use /HistoryNotes
       - Privilege min: History > Vendor History/Notes > Add
 
-    DEFAULT dry_run=true. Live requires approved_by.
+    DEFAULT dry_run=true. Live requires approved_by AND requested_by (who asked; any KP Slack channel member may approve). Live writes add 'Via Lucy: requested by X, approved by Y' to the RM record.
     file_path must be readable on the MCP host.
     """
     try:
@@ -2221,7 +2274,7 @@ def rm_attach_vendor_file(
             dry_run=bool(dry_run),
             idempotency_key=key, idempotency_enforced=enforce_key,
             reason=reason or "attach vendor file",
-            approved_by=approved_by,
+            approved_by=approved_by, requested_by=requested_by,
             request_plan=plan,
             meta={
                 "vendor_id": vid,
@@ -2250,6 +2303,7 @@ def rm_attach_work_order_photo(
     idempotency_key: str = "",
     reason: str = "",
     approved_by: str | None = None,
+    requested_by: str | None = None,
 ) -> str:
     """Attach a photo/file to a work order via history note + upload.
 
@@ -2260,7 +2314,7 @@ def rm_attach_work_order_photo(
     This is the intended maintenance WO photo path. Unit UploadImage is a
     different gallery feature — do not use that for crew WO photos.
 
-    DEFAULT dry_run=true. Live requires approved_by.
+    DEFAULT dry_run=true. Live requires approved_by AND requested_by (who asked; any KP Slack channel member may approve). Live writes add 'Via Lucy: requested by X, approved by Y' to the RM record.
     file_path must be readable on the MCP host.
     """
     try:
@@ -2293,7 +2347,7 @@ def rm_attach_work_order_photo(
             dry_run=bool(dry_run),
             idempotency_key=key, idempotency_enforced=enforce_key,
             reason=reason or "attach work order photo",
-            approved_by=approved_by,
+            approved_by=approved_by, requested_by=requested_by,
             request_plan=plan,
             meta={
                 "work_order_id": wid,
@@ -2524,6 +2578,7 @@ def rm_create_vendor_bill(
     idempotency_key: str = "",
     reason: str = "",
     approved_by: str | None = None,
+    requested_by: str | None = None,
 ) -> str:
     """Create a vendor bill (Payables > Bills). Default dry_run=true; live needs approved_by."""
     try:
@@ -2562,7 +2617,7 @@ def rm_create_vendor_bill(
                     return json.dumps({"ok": False, "error": {"code": "duplicate_bill", "message": "Matching bill(s) already exist"}, "data": {"matched": existing, "filter": ";".join(filt), "dry_run": bool(dry_run)}}, default=str)
         plan, warnings = build_create_vendor_bill_plan(account_id=int(account_id), transaction_date=transaction_date, post_date=post_date, due_date=due_date, bill_details=details, reference=reference or "", comment=comment or "", file_path=(file_path or "").strip() or None, file_description=file_description or "", location_id=location_id)
         key, enforce_key = _idempotency(idempotency_key, "bill-%s-%s-%s-%s" % (int(account_id), (reference or "").strip() or "noref", str(due_date)[:10], abs(hash(json.dumps(details, sort_keys=True))) % 10000000))
-        result = guarded_write(client(), action="create_vendor_bill", dry_run=bool(dry_run), idempotency_key=key, idempotency_enforced=enforce_key, reason=reason or "create vendor bill", approved_by=approved_by, request_plan=plan, meta={"account_id": int(account_id), "reference": reference or None, "due_date": due_date, "location_id": location_id, "file_path": (file_path or None) or None, "validation_warnings": warnings, "duplicate_check": "skipped" if skip_duplicate_check else "AccountID+Reference+DueDate", "kind": "vendor_bill_create"})
+        result = guarded_write(client(), action="create_vendor_bill", dry_run=bool(dry_run), idempotency_key=key, idempotency_enforced=enforce_key, reason=reason or "create vendor bill", approved_by=approved_by, requested_by=requested_by, request_plan=plan, meta={"account_id": int(account_id), "reference": reference or None, "due_date": due_date, "location_id": location_id, "file_path": (file_path or None) or None, "validation_warnings": warnings, "duplicate_check": "skipped" if skip_duplicate_check else "AccountID+Reference+DueDate", "kind": "vendor_bill_create"})
         if warnings:
             result = {**result, "validation_warnings": warnings}
         if result.get("ok") or result.get("dry_run"):
@@ -2572,7 +2627,7 @@ def rm_create_vendor_bill(
         return _err(exc)
 
 @mcp.tool()
-def rm_attach_bill_file(bill_id: int, file_path: str, description: str = "", mode: str = "upload", meta_tag: str = "File1", location_id: int | None = 1, dry_run: bool = True, idempotency_key: str = "", reason: str = "", approved_by: str | None = None) -> str:
+def rm_attach_bill_file(bill_id: int, file_path: str, description: str = "", mode: str = "upload", meta_tag: str = "File1", location_id: int | None = 1, dry_run: bool = True, idempotency_key: str = "", reason: str = "", approved_by: str | None = None, requested_by: str | None = None) -> str:
     """Attach a file/PDF to an existing vendor bill. dry_run default; live needs approved_by."""
     try:
         bid = int(bill_id)
@@ -2589,7 +2644,7 @@ def rm_attach_bill_file(bill_id: int, file_path: str, description: str = "", mod
             return _err(ValueError("bill %s not found" % bid))
         plan = build_attach_bill_file_plan(bill_id=bid, file_path=path, description=description or "", mode=mode or "upload", meta_tag=meta_tag or "File1", location_id=location_id)
         key, enforce_key = _idempotency(idempotency_key, "bill-file-%s-%s" % (bid, abs(hash(path + (mode or "") + (meta_tag or ""))) % 10000000))
-        result = guarded_write(client(), action="attach_bill_file", dry_run=bool(dry_run), idempotency_key=key, idempotency_enforced=enforce_key, reason=reason or "attach bill file", approved_by=approved_by, request_plan=plan, meta={"bill_id": bid, "file_path": path, "mode": mode, "location_id": location_id, "kind": "vendor_bill_attachment"})
+        result = guarded_write(client(), action="attach_bill_file", dry_run=bool(dry_run), idempotency_key=key, idempotency_enforced=enforce_key, reason=reason or "attach bill file", approved_by=approved_by, requested_by=requested_by, request_plan=plan, meta={"bill_id": bid, "file_path": path, "mode": mode, "location_id": location_id, "kind": "vendor_bill_attachment"})
         if result.get("ok") or result.get("dry_run"):
             return _ok(result)
         return json.dumps({"ok": False, "error": result.get("error"), "data": result}, default=str)
@@ -2597,7 +2652,7 @@ def rm_attach_bill_file(bill_id: int, file_path: str, description: str = "", mod
         return _err(exc)
 
 @mcp.tool()
-def rm_update_vendor_bill(bill_id: int, fields_json: str, location_id: int | None = 1, dry_run: bool = True, idempotency_key: str = "", reason: str = "", approved_by: str | None = None) -> str:
+def rm_update_vendor_bill(bill_id: int, fields_json: str, location_id: int | None = 1, dry_run: bool = True, idempotency_key: str = "", reason: str = "", approved_by: str | None = None, requested_by: str | None = None) -> str:
     """Update vendor bill via POST upsert + fields= mask. dry_run default; live needs approved_by."""
     try:
         bid = int(bill_id)
@@ -2611,7 +2666,7 @@ def rm_update_vendor_bill(bill_id: int, fields_json: str, location_id: int | Non
             return _err(ValueError("fields_json must be a non-empty object"))
         plan = build_update_vendor_bill_plan(bill_id=bid, fields=fields, location_id=location_id)
         key, enforce_key = _idempotency(idempotency_key, "bill-upd-%s-%s" % (bid, abs(hash(raw)) % 10000000))
-        result = guarded_write(client(), action="update_vendor_bill", dry_run=bool(dry_run), idempotency_key=key, idempotency_enforced=enforce_key, reason=reason or "update vendor bill", approved_by=approved_by, request_plan=plan, meta={"bill_id": bid, "fields": fields, "location_id": location_id, "kind": "vendor_bill_update"})
+        result = guarded_write(client(), action="update_vendor_bill", dry_run=bool(dry_run), idempotency_key=key, idempotency_enforced=enforce_key, reason=reason or "update vendor bill", approved_by=approved_by, requested_by=requested_by, request_plan=plan, meta={"bill_id": bid, "fields": fields, "location_id": location_id, "kind": "vendor_bill_update"})
         if result.get("ok") or result.get("dry_run"):
             return _ok(result)
         return json.dumps({"ok": False, "error": result.get("error"), "data": result}, default=str)
@@ -2751,6 +2806,7 @@ def rm_create_credit_card_transaction(
     idempotency_key: str = "",
     reason: str = "",
     approved_by: str | None = None,
+    requested_by: str | None = None,
 ) -> str:
     """Post a credit card charge (not a vendor bill, not a rent receipt).
 
@@ -2852,7 +2908,7 @@ def rm_create_credit_card_transaction(
             dry_run=bool(dry_run),
             idempotency_key=key, idempotency_enforced=enforce_key,
             reason=reason or "create credit card charge",
-            approved_by=approved_by,
+            approved_by=approved_by, requested_by=requested_by,
             request_plan=plan,
             meta={
                 "credit_card_id": int(credit_card_id),
@@ -2886,6 +2942,7 @@ def rm_attach_credit_card_file(
     idempotency_key: str = "",
     reason: str = "",
     approved_by: str | None = None,
+    requested_by: str | None = None,
 ) -> str:
     """Attach a scan to an existing credit card charge. dry_run default; live needs approved_by."""
     try:
@@ -2923,7 +2980,7 @@ def rm_attach_credit_card_file(
             dry_run=bool(dry_run),
             idempotency_key=key, idempotency_enforced=enforce_key,
             reason=reason or "attach credit card scan",
-            approved_by=approved_by,
+            approved_by=approved_by, requested_by=requested_by,
             request_plan=plan,
             meta={
                 "transaction_id": tid,
@@ -2948,6 +3005,7 @@ def rm_update_credit_card_transaction(
     idempotency_key: str = "",
     reason: str = "",
     approved_by: str | None = None,
+    requested_by: str | None = None,
 ) -> str:
     """Update memo/reference/date on a credit card charge via POST + fields= mask.
 
@@ -2975,7 +3033,7 @@ def rm_update_credit_card_transaction(
             dry_run=bool(dry_run),
             idempotency_key=key, idempotency_enforced=enforce_key,
             reason=reason or "update credit card charge",
-            approved_by=approved_by,
+            approved_by=approved_by, requested_by=requested_by,
             request_plan=plan,
             meta={"transaction_id": tid, "fields": fields, "location_id": location_id, "kind": "credit_card_update"},
         )
@@ -3112,6 +3170,7 @@ def rm_create_check(
     idempotency_key: str = "",
     reason: str = "",
     approved_by: str | None = None,
+    requested_by: str | None = None,
 ) -> str:
     """Record a paid receipt as a check written from a bank. Not a rent receipt. Not a vendor bill.
 
@@ -3223,7 +3282,7 @@ def rm_create_check(
             dry_run=bool(dry_run),
             idempotency_key=key, idempotency_enforced=enforce_key,
             reason=reason or "create paid receipt check",
-            approved_by=approved_by,
+            approved_by=approved_by, requested_by=requested_by,
             request_plan=plan,
             meta={
                 "bank_id": int(bank_id),
@@ -3259,6 +3318,7 @@ def rm_attach_check_file(
     idempotency_key: str = "",
     reason: str = "",
     approved_by: str | None = None,
+    requested_by: str | None = None,
 ) -> str:
     """Attach a scan to an existing check. dry_run default; live needs approved_by. Not a rent receipt."""
     try:
@@ -3296,7 +3356,7 @@ def rm_attach_check_file(
             dry_run=bool(dry_run),
             idempotency_key=key, idempotency_enforced=enforce_key,
             reason=reason or "attach check scan",
-            approved_by=approved_by,
+            approved_by=approved_by, requested_by=requested_by,
             request_plan=plan,
             meta={
                 "check_id": cid,
@@ -3321,6 +3381,7 @@ def rm_update_check(
     idempotency_key: str = "",
     reason: str = "",
     approved_by: str | None = None,
+    requested_by: str | None = None,
 ) -> str:
     """Update memo, reference, payee, or date on a check via POST + fields= mask.
 
@@ -3346,7 +3407,7 @@ def rm_update_check(
             dry_run=bool(dry_run),
             idempotency_key=key, idempotency_enforced=enforce_key,
             reason=reason or "update check",
-            approved_by=approved_by,
+            approved_by=approved_by, requested_by=requested_by,
             request_plan=plan,
             meta={"check_id": cid, "fields": fields, "location_id": location_id, "kind": "check_update"},
         )

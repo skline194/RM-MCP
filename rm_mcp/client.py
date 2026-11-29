@@ -18,6 +18,8 @@ from typing import Any
 
 import requests
 
+from .close_guard import CloseBlockedError, write_close_block_reason
+
 log = logging.getLogger("rm-mcp.client")
 
 # Extra tries after the first GET. 429 / 502 / 503 / 504 and timeouts only.
@@ -467,6 +469,13 @@ class RMClient:
         """
         if json_body is not None and files is not None:
             raise ValueError("json_body and files cannot both be set")
+        # Last line of defence: no code path may close a service issue / work order.
+        if method.upper() != "GET":
+            blocked = write_close_block_reason(
+                method, path, json_body=json_body, data=data, params=params
+            )
+            if blocked:
+                raise CloseBlockedError(blocked)
         url = f"{self.base}/{path.lstrip('/')}"
 
         def _do(token: str | None) -> requests.Response:

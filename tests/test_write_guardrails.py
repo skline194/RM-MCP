@@ -31,6 +31,8 @@ _ENV_KEYS = (
     "RM_PARTNER_TOKEN",
     "RM_TOKEN_CACHE",
     "RM_WRITE_AUDIT_LOG",
+    "RM_ATTRIBUTION_NOTES",
+    "RM_ATTRIBUTION_AGENT",
     "username",
     "password",
     "base_url",
@@ -174,6 +176,8 @@ class WriteGuardrailTests(unittest.TestCase):
         self.sample = Path(self.tmp.name) / "note.txt"
         self.sample.write_bytes(b"photo-bytes")
         self._env = {key: os.environ.pop(key, None) for key in _ENV_KEYS}
+        # Existing tests check exact request plans; attribution has its own tests.
+        os.environ["RM_ATTRIBUTION_NOTES"] = "0"
         self._audit_patch = mock.patch("rm_mcp.writes.AUDIT_PATH", self.audit)
         self._token_patch = mock.patch("rm_mcp.client.TOKEN_CACHE_PATH", self.cache_path)
         self._audit_patch.start()
@@ -201,6 +205,8 @@ class WriteGuardrailTests(unittest.TestCase):
         for key, value in self._env.items():
             if value is not None:
                 os.environ[key] = value
+            else:
+                os.environ.pop(key, None)
         self.tmp.cleanup()
 
     def make_client(self) -> RMClient:
@@ -594,7 +600,7 @@ class WriteGuardrailTests(unittest.TestCase):
                 raw = json.loads(case["call"]({
                     "dry_run": True,
                     "idempotency_key": f"dry-{name}",
-                    "approved_by": "steve",
+                    "approved_by": "steve", "requested_by": "pat",
                 }))
                 self.assertTrue(raw["ok"], raw)
                 self.assertTrue(raw["data"]["dry_run"])
@@ -611,7 +617,7 @@ class WriteGuardrailTests(unittest.TestCase):
                 raw = json.loads(case["call"]({
                     "dry_run": False,
                     "idempotency_key": f"noapprove-{name}",
-                    "approved_by": "",
+                    "approved_by": "", "requested_by": "pat",
                 }))
                 self.assertFalse(raw["ok"], raw)
                 self.assertEqual(raw["error"]["code"], "approval_required")
@@ -627,7 +633,7 @@ class WriteGuardrailTests(unittest.TestCase):
                 raw = json.loads(case["call"]({
                     "dry_run": True,
                     "idempotency_key": f"live-{name}",
-                    "approved_by": "steve",
+                    "approved_by": "steve", "requested_by": "pat",
                 }))
                 self.assertTrue(raw["ok"], raw)
                 self.assertEqual(self.write_calls(), [])
@@ -637,7 +643,7 @@ class WriteGuardrailTests(unittest.TestCase):
                 raw = json.loads(case["call"]({
                     "dry_run": False,
                     "idempotency_key": f"live-{name}",
-                    "approved_by": "steve",
+                    "approved_by": "steve", "requested_by": "pat",
                 }))
                 self.assertTrue(raw["ok"], raw)
                 self.assertFalse(raw["data"].get("idempotent_replay"))
@@ -660,7 +666,7 @@ class WriteGuardrailTests(unittest.TestCase):
                 raw = json.loads(case["call"]({
                     "dry_run": False,
                     "idempotency_key": f"live-{name}",
-                    "approved_by": "steve",
+                    "approved_by": "steve", "requested_by": "pat",
                 }))
                 self.assertTrue(raw["ok"], raw)
                 self.assertTrue(raw["data"]["idempotent_replay"])
@@ -683,7 +689,7 @@ class WriteGuardrailTests(unittest.TestCase):
 
         self.clear_calls()
         raw = json.loads(self.server.rm_create_work_order(
-            title="Leaky faucet", dry_run=False, approved_by="   ", idempotency_key="blank-approval"
+            title="Leaky faucet", dry_run=False, approved_by="   ", requested_by="pat", idempotency_key="blank-approval"
         ))
         self.assertFalse(raw["ok"])
         self.assertEqual(raw["error"]["code"], "approval_required")
@@ -698,7 +704,7 @@ class WriteGuardrailTests(unittest.TestCase):
                     field_id=field_id,
                     value="Yes",
                     dry_run=False,
-                    approved_by="steve",
+                    approved_by="steve", requested_by="pat",
                     idempotency_key=f"bad-udf-{field_id}",
                 ))
                 self.assertFalse(raw["ok"], raw)
@@ -708,7 +714,7 @@ class WriteGuardrailTests(unittest.TestCase):
         self.clear_calls()
         raw = json.loads(self.server.rm_update_unit_udf(
             unit_id=7, field_id=731, value="true", dry_run=False,
-            approved_by="steve", idempotency_key="udf-731",
+            approved_by="steve", requested_by="pat", idempotency_key="udf-731",
         ))
         self.assertTrue(raw["ok"], raw)
         self.assertEqual(self.write_calls()[0]["kwargs"]["json"], {
@@ -719,7 +725,7 @@ class WriteGuardrailTests(unittest.TestCase):
         self.clear_calls()
         raw = json.loads(self.server.rm_update_unit_udf(
             unit_id=7, field_id=732, value="1500", dry_run=False,
-            approved_by="steve", idempotency_key="udf-732",
+            approved_by="steve", requested_by="pat", idempotency_key="udf-732",
         ))
         self.assertTrue(raw["ok"], raw)
         self.assertEqual(self.write_calls()[0]["kwargs"]["json"], {
@@ -773,7 +779,7 @@ class WriteGuardrailTests(unittest.TestCase):
                     dry_run=True,
                     idempotency_key=f"policy-{label}",
                     reason="probe",
-                    approved_by="steve",
+                    approved_by="steve", requested_by="pat",
                     request_plan=request_plan,
                     idempotency_enforced=True,
                 )
@@ -788,10 +794,10 @@ class WriteGuardrailTests(unittest.TestCase):
     def test_same_title_without_a_key_is_not_treated_as_a_duplicate(self) -> None:
         self.clear_calls()
         first = json.loads(self.server.rm_create_work_order(
-            title="Leaky faucet", dry_run=False, approved_by="steve"
+            title="Leaky faucet", dry_run=False, approved_by="steve", requested_by="pat"
         ))
         second = json.loads(self.server.rm_create_work_order(
-            title="Leaky faucet", dry_run=False, approved_by="steve"
+            title="Leaky faucet", dry_run=False, approved_by="steve", requested_by="pat"
         ))
         self.assertTrue(first["ok"], first)
         self.assertTrue(second["ok"], second)
@@ -814,12 +820,12 @@ class WriteGuardrailTests(unittest.TestCase):
         self.clear_calls()
         first = json.loads(self.server.rm_add_note(
             entity_type="Tenant", parent_id=5, note="hello",
-            dry_run=False, approved_by="steve", idempotency_key="retry-me",
+            dry_run=False, approved_by="steve", requested_by="pat", idempotency_key="retry-me",
         ))
         self.assertFalse(first["ok"], first)
         second = json.loads(self.server.rm_add_note(
             entity_type="Tenant", parent_id=5, note="hello",
-            dry_run=False, approved_by="steve", idempotency_key="retry-me",
+            dry_run=False, approved_by="steve", requested_by="pat", idempotency_key="retry-me",
         ))
         self.assertTrue(second["ok"], second)
         self.assertFalse(second["data"].get("idempotent_replay"))
@@ -839,7 +845,7 @@ class WriteGuardrailTests(unittest.TestCase):
         self.clear_calls()
         kwargs = {
             "dry_run": False,
-            "approved_by": "steve",
+            "approved_by": "steve", "requested_by": "pat",
             "idempotency_key": "partial-photo",
         }
         first = json.loads(self.server.rm_attach_work_order_photo(
@@ -861,12 +867,12 @@ class WriteGuardrailTests(unittest.TestCase):
         self.clear_calls()
         first = json.loads(self.server.rm_add_note(
             entity_type="Tenant", parent_id=5, note="hello",
-            dry_run=False, approved_by="steve", idempotency_key="once",
+            dry_run=False, approved_by="steve", requested_by="pat", idempotency_key="once",
         ))
         self.assertTrue(first["ok"], first)
         second = json.loads(self.server.rm_add_note(
             entity_type="Tenant", parent_id=5, note="goodbye",
-            dry_run=False, approved_by="steve", idempotency_key="once",
+            dry_run=False, approved_by="steve", requested_by="pat", idempotency_key="once",
         ))
         self.assertFalse(second["ok"], second)
         self.assertEqual(second["error"]["code"], "idempotency_conflict")
@@ -884,7 +890,7 @@ class WriteGuardrailTests(unittest.TestCase):
         self.clear_calls()
         raw = json.loads(self.server.rm_add_note(
             entity_type="Tenant", parent_id=5, note="hello",
-            dry_run=False, approved_by="steve", idempotency_key="stuck-key",
+            dry_run=False, approved_by="steve", requested_by="pat", idempotency_key="stuck-key",
         ))
         self.assertFalse(raw["ok"], raw)
         self.assertEqual(raw["error"]["code"], "idempotency_uncertain")
@@ -962,7 +968,7 @@ class WriteGuardrailTests(unittest.TestCase):
             self.clear_calls()
             live = json.loads(self.server.rm_add_note(
                 entity_type="Tenant", parent_id=5, note="hello",
-                dry_run=False, approved_by="steve", idempotency_key="blocked-live",
+                dry_run=False, approved_by="steve", requested_by="pat", idempotency_key="blocked-live",
             ))
             self.assertFalse(live["ok"], live)
             self.assertEqual(live["error"]["code"], "audit_log_failed")
@@ -991,7 +997,7 @@ class WriteGuardrailTests(unittest.TestCase):
             self.clear_calls()
             raw = json.loads(self.server.rm_add_note(
                 entity_type="Tenant", parent_id=5, note="hello",
-                dry_run=False, approved_by="steve", idempotency_key="disk-full",
+                dry_run=False, approved_by="steve", requested_by="pat", idempotency_key="disk-full",
             ))
         self.assertFalse(raw["ok"], raw)
         self.assertEqual(raw["error"]["code"], "audit_log_failed")
@@ -1002,7 +1008,7 @@ class WriteGuardrailTests(unittest.TestCase):
         before = len(self.write_calls())
         again = json.loads(self.server.rm_add_note(
             entity_type="Tenant", parent_id=5, note="hello",
-            dry_run=False, approved_by="steve", idempotency_key="disk-full",
+            dry_run=False, approved_by="steve", requested_by="pat", idempotency_key="disk-full",
         ))
         self.assertFalse(again["ok"], again)
         self.assertEqual(again["error"]["code"], "idempotency_uncertain")
@@ -1053,7 +1059,7 @@ class WriteGuardrailTests(unittest.TestCase):
                 dry_run=True,
                 idempotency_key="secret-fields",
                 reason="header x-rm12api-apitoken: abcdefghijklmnop",
-                approved_by="steve",
+                approved_by="steve", requested_by="pat",
                 request_plan=[{
                     "method": "POST",
                     "path": "/Notes",

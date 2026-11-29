@@ -32,7 +32,7 @@ The server refuses to start in remote mode without the Access settings, unless t
 
 ## What remote mode exposes
 - **Withheld entirely** (not registered): vendor bills/GL, credit-card transactions, checks/banks (16 tools), and the 4 tools that read a `file_path` on the server's disk (`rm_upload_unit_image`, `rm_upload_history_attachment`, `rm_attach_vendor_file`, `rm_attach_work_order_photo`). Otherwise a remote caller could upload any server file, credentials included, to RM. A content-upload variant is a follow-up.
-- **Kept, with every guardrail unchanged:** reads, plus guarded writes (`rm_create_work_order`, `rm_update_work_order`, `rm_link_work_order`, `rm_create_task`, `rm_add_note`, `rm_update_unit_udf`). Guardrails: `dry_run=true` default, `approved_by` for live, explicit durable `idempotency_key`, and a write audit log written before the send. No delete tools exist.
+- **Kept, with every guardrail unchanged:** reads, plus guarded writes (`rm_create_work_order`, `rm_update_work_order`, `rm_link_work_order`, `rm_create_task`, `rm_add_note`, `rm_update_unit_udf`). Guardrails: `dry_run=true` default, `approved_by` and `requested_by` for live, a hard block on closing any work order (`close_guard.py`), `Via Lucy: requested by X, approved by Y` written onto the RM record, explicit durable `idempotency_key`, and a write audit log written before the send. No delete tools exist.
 - **Tool deadline:** a call over the timeout returns `ToolTimeout`. The worker may still finish. For writes, retry only with the **same** idempotency key.
 - **One token cache:** one service process and one `RM_TOKEN_CACHE`. The existing flock means a login happens at most once across workers, and the login budget refuses a login before it's sent.
 
