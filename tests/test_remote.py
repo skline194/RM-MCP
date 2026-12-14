@@ -120,7 +120,7 @@ class TransportSwitchTests(unittest.TestCase):
         names = {t.name for t in server.mcp._tool_manager.list_tools()}
         # Importing remote must not strip anything from the stdio server.
         self.assertTrue(remote.REMOTE_EXCLUDED_TOOLS <= names)
-        self.assertEqual(len(names), 76)
+        self.assertEqual(len(names), 78)
         for tool in server.mcp._tool_manager.list_tools():
             self.assertIsNone(getattr(tool.fn, "__wrapped__", None), tool.name)
 
@@ -380,7 +380,7 @@ class RealServerSubprocessTests(unittest.TestCase):
             self.assertEqual(r.status_code, 200, r.text)
             names = {t["name"] for t in r.json()["result"]["tools"]}
             self.assertFalse(names & remote.REMOTE_EXCLUDED_TOOLS)
-            self.assertEqual(len(names), 76 - len(remote.REMOTE_EXCLUDED_TOOLS))
+            self.assertEqual(len(names), 78 - len(remote.REMOTE_EXCLUDED_TOOLS))
             for keep in ("rm_create_work_order", "rm_update_work_order", "rm_add_note", "rm_create_task",
                          "rm_update_unit_udf", "rm_rent_roll", "rm_auth_status"):
                 self.assertIn(keep, names)

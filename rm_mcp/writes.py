@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from .client import RMClient
+from .charge_guard import charge_write_block_reason
 from .close_guard import write_close_block_reason
 
 log = logging.getLogger("rm-mcp.writes")
@@ -302,6 +303,27 @@ def _idempotency_decision(
     return "replay", event
 
 
+def has_enforced_attempt(key: str) -> bool:
+    """True when an explicit idempotency_key already has a pending, committed or partial live write.
+
+    Tools use this to let guarded_write replay (or refuse) a repeat instead of
+    stopping it earlier with a "this already exists" check.
+    """
+    key = (key or "").strip()
+    if not key:
+        return False
+    try:
+        events = _load_events(resolve_audit_path())
+    except Exception:  # noqa: BLE001
+        return False
+    return any(
+        str(e.get("idempotency_key") or "") == key
+        and e.get("idempotency_enforced")
+        and e.get("result") in {"pending", "committed", "partial"}
+        for e in events
+    )
+
+
 def _iter_dicts(value: Any) -> Iterator[dict[str, Any]]:
     if isinstance(value, dict):
         yield value
@@ -335,6 +357,15 @@ def policy_block_reason(request_plan: list[dict[str, Any]]) -> str | None:
         )
         if close_reason:
             return close_reason
+        charge_reason = charge_write_block_reason(
+            method or "POST",
+            path,
+            json_body=step.get("json_body"),
+            data=multipart.get("data_fields"),
+            params=step.get("params"),
+        )
+        if charge_reason:
+            return charge_reason
         if "UserDefinedValues" in path:
             body = step.get("json_body")
             fid = body.get("UserDefinedFieldID") if isinstance(body, dict) else None
@@ -347,8 +378,8 @@ def policy_block_reason(request_plan: list[dict[str, Any]]) -> str | None:
 
 
 def classify_write_error(exc: Exception) -> dict[str, Any]:
-    if getattr(exc, "code", None) == "close_not_allowed":
-        return {"code": "close_not_allowed", "status": None, "message": str(exc)[:600], "body": ""}
+    if getattr(exc, "code", None) in {"close_not_allowed", "charge_not_allowed"}:
+        return {"code": str(exc.code), "status": None, "message": str(exc)[:600], "body": ""}  # type: ignore[attr-defined]
     status = getattr(exc, "status", None)
     body = getattr(exc, "body", None) or str(exc)
     msg = str(exc)
@@ -397,7 +428,11 @@ def extract_entity_ids(payload: Any) -> dict[str, Any]:
         "ID",  # Bills primary key
         "BillID",
         "BillDetailID",
+        "ChargeID",
     )
+    charge_ids = [r["ChargeID"] for r in rows if isinstance(r, dict) and r.get("ChargeID") is not None]
+    if len(charge_ids) > 1:
+        ids["ChargeIDs"] = charge_ids
     for row in rows:
         if not isinstance(row, dict):
             continue
