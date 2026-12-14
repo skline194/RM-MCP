@@ -18,6 +18,7 @@ from typing import Any
 
 import requests
 
+from .charge_guard import ChargeBlockedError, charge_write_block_reason
 from .close_guard import CloseBlockedError, write_close_block_reason
 
 log = logging.getLogger("rm-mcp.client")
@@ -476,6 +477,12 @@ class RMClient:
             )
             if blocked:
                 raise CloseBlockedError(blocked)
+            # Charges: the only write allowed is adding new positive charge lines.
+            blocked = charge_write_block_reason(
+                method, path, json_body=json_body, data=data, params=params
+            )
+            if blocked:
+                raise ChargeBlockedError(blocked)
         url = f"{self.base}/{path.lstrip('/')}"
 
         def _do(token: str | None) -> requests.Response:

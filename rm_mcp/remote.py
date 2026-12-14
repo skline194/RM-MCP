@@ -79,6 +79,8 @@ FINANCIAL_TOOLS = frozenset(
         "rm_create_check",
         "rm_attach_check_file",
         "rm_update_check",
+        # tenant ledger charges (posting money). rm_list_charge_types is a read and stays available.
+        "rm_create_charge",
     }
 )
 # These take `file_path` on the server's own disk. A remote caller has no files

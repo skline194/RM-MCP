@@ -59,6 +59,7 @@ WRITE_TOOLS = (
     "rm_create_check",
     "rm_attach_check_file",
     "rm_update_check",
+    "rm_create_charge",
 )
 
 ISSUE = {
@@ -73,6 +74,22 @@ ISSUE = {
     "IsClosed": True,
     "CloseDate": "2026-01-02",
     "CloseUserID": 9,
+}
+
+
+CHARGE_TENANT = {
+    "TenantID": 4162,
+    "Name": "Vestis Services LLC",
+    "Status": "Current",
+    "Leases": [{"LeaseID": 4162, "TenantID": 4162, "UnitID": 1143, "PropertyID": 810, "MoveOutDate": None}],
+}
+CHARGE_TYPE = {
+    "ChargeTypeID": 77,
+    "Name": "CREGAS",
+    "Description": "CRE Natural Gas",
+    "GLAccountID": 501,
+    "IsActive": True,
+    "GLAccount": {"GLAccountID": 501, "Name": "CRE-Natural Gas", "Reference": "4506"},
 }
 
 
@@ -127,6 +144,14 @@ class Transport:
 
 
 def _route_get(url: str) -> FakeResponse:
+    if url.endswith("/Tenants"):
+        return FakeResponse(200, [CHARGE_TENANT])
+    if url.endswith("/ChargeTypes"):
+        return FakeResponse(200, [CHARGE_TYPE])
+    if url.endswith("/Units"):
+        return FakeResponse(200, [{"UnitID": 1143, "Name": "Suite 1", "PropertyID": 810}])
+    if url.endswith("/Charges"):
+        return FakeResponse(200, [])
     if "/ServiceManagerIssues/" in url:
         return FakeResponse(200, dict(ISSUE))
     if "/UserDefinedValues" in url:
@@ -535,6 +560,29 @@ class WriteGuardrailTests(unittest.TestCase):
                 }],
             },
             {
+                "name": "rm_create_charge",
+                "call": lambda kw: self.server.rm_create_charge(
+                    tenant_id=4162,
+                    charge_type="CREGAS",
+                    amount=216.32,
+                    transaction_date="2026-12-01",
+                    comment="Citizens gas Nov 2026",
+                    **kw,
+                ),
+                "steps": [{
+                    "path": "/Charges",
+                    "json": [{
+                        "AccountID": 4162,
+                        "ChargeTypeID": 77,
+                        "Amount": 216.32,
+                        "TransactionDate": "2026-12-01",
+                        "UnitID": 1143,
+                        "Comment": "Citizens gas Nov 2026",
+                        "PropertyID": 810,
+                    }],
+                }],
+            },
+            {
                 "name": "rm_update_check",
                 "call": lambda kw: self.server.rm_update_check(
                     check_id=13, fields_json='{"Reference": "1001"}', **kw
@@ -579,9 +627,9 @@ class WriteGuardrailTests(unittest.TestCase):
         if expected["path"] == "/Bills" and isinstance(kwargs.get("json"), list):
             self.assertNotIn("Amount", kwargs["json"][0])
 
-    def test_tool_count_stays_at_76_and_write_tools_remain(self) -> None:
+    def test_tool_count_stays_at_78_and_write_tools_remain(self) -> None:
         names = [tool.name for tool in self.server.mcp._tool_manager.list_tools()]
-        self.assertEqual(len(names), 76)
+        self.assertEqual(len(names), 78)
         self.assertEqual(len(names), len(set(names)))
         for name in WRITE_TOOLS:
             self.assertIn(name, names)

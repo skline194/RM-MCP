@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sys
 from datetime import date, datetime, timezone
@@ -44,6 +45,12 @@ from .normalize import (
     normalize_work_order,
 )
 from .close_guard import CloseBlockedError, status_close_reason
+from .charges import (
+    fetch_charge_types,
+    match_charge_types,
+    parse_line_specs,
+    prepare_create_charges,
+)
 from .writes import (
     ALLOWLISTED_UDF_FIELD_IDS,
     add_attribution,
@@ -68,8 +75,10 @@ from .writes import (
     build_upload_history_attachment_plan,
     build_upload_unit_image_plan,
     guarded_write,
+    has_enforced_attempt,
     load_write_matrix,
 )
+from .writes import attribution_enabled, attribution_text
 
 logging.basicConfig(level=logging.INFO, stream=sys.stderr)
 log = logging.getLogger("rm-mcp")
@@ -3042,6 +3051,184 @@ def rm_update_credit_card_transaction(
             return _ok(result)
         return json.dumps({"ok": False, "error": result.get("error"), "data": result}, default=str)
     except Exception as exc:
+        return _err(exc)
+
+
+@mcp.tool()
+def rm_list_charge_types(
+    code: str | None = None,
+    query: str | None = None,
+    active_only: bool = True,
+    limit: int = 50,
+) -> str:
+    """Look up charge types and the GL account each one posts to (read-only).
+
+    code: exact charge type code (ChargeType.Name, e.g. "CREGAS"), case-insensitive.
+    query: text that must appear in the code, description, GL number or GL name.
+    With neither, lists charge types (up to limit). Each row has charge_type_id, code,
+    description, gl_account_id, gl_account_number (the GL reference, e.g. 4506) and gl_account_name.
+    Use charge_type_id or code with rm_create_charge.
+
+    RM call: GET /ChargeTypes with embeds=GLAccount (one call). If RM rejects the embed,
+    falls back to GET /ChargeTypes + GET /GLAccounts joined here. meta.lookup_pattern says which ran.
+    """
+    try:
+        code_text = (code or "").strip()
+        rows, source, pattern = fetch_charge_types(client(), code=code_text or None)
+        if code_text:
+            rows = [r for r in rows if str(r.get("code") or "").strip().lower() == code_text.lower()]
+        rows = match_charge_types(rows, query or "")
+        if active_only:
+            rows = [r for r in rows if r.get("is_active") is not False]
+        rows.sort(key=lambda r: str(r.get("code") or "").lower())
+        cap = _clamp(limit, 1, 500)
+        out = rows[:cap]
+        return _ok(
+            out,
+            **_cutoff_meta(
+                source,
+                len(out),
+                row_capped=len(rows) > cap,
+                count=len(out),
+                code=code_text or None,
+                query=query,
+                active_only=active_only,
+                lookup_pattern=pattern,
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+@mcp.tool()
+def rm_create_charge(
+    tenant_id: int | None = None,
+    lease_id: int | None = None,
+    charge_type: str = "",
+    amount: float | None = None,
+    transaction_date: str = "",
+    comment: str = "",
+    unit_id: int | None = None,
+    reference: str = "",
+    lines_json: str = "",
+    expected_gl_account: str = "",
+    skip_duplicate_check: bool = False,
+    one_request_per_line: bool = False,
+    dry_run: bool = True,
+    idempotency_key: str = "",
+    reason: str = "",
+    approved_by: str | None = None,
+    requested_by: str | None = None,
+) -> str:
+    """Add NEW charge(s) to ONE tenant's ledger (Receivables > Charges). Adds only: never deletes, voids, reverses, credits or edits.
+
+    Who: tenant_id and/or lease_id (AccountID is the TenantID; a lease_id alone is resolved to its tenant).
+    What, one line: charge_type (code like "CREGAS", or a numeric ChargeTypeID), amount, transaction_date (YYYY-MM-DD), comment.
+    What, several lines: lines_json = JSON array (max 50) of objects with amount (required) and
+    optional charge_type, transaction_date, comment (or description), reference, unit_id.
+    The top-level charge_type, transaction_date, comment, reference and unit_id are the defaults for lines that omit them.
+    Give amount OR lines_json, not both.
+
+    unit_id: optional. It must be a unit on the tenant (or on lease_id). Left out, it defaults to the lease's unit
+    or the tenant's only active unit. Amounts must be above 0 with at most 2 decimals (max 100,000.00 a line).
+    comment is required: it is the text on the tenant ledger. Live writes add 'Via Lucy: requested by X, approved by Y' to it.
+    expected_gl_account: optional GL number or id (e.g. "4506") that the charge type must post to; refuses on mismatch.
+    skip_duplicate_check: by default a live write is refused when the ledger already has a charge with the same
+    type, amount and date, or a line repeats exactly. one_request_per_line: use if RM rejects a multi-line batch.
+
+    DEFAULT dry_run=true: validates everything (tenant, lease, unit, charge types, amounts, dates) and returns
+    data.preview with each line, the GL account, and the total. Nothing is sent.
+    Live (dry_run=false) needs approved_by AND requested_by (who asked; any KP Slack channel member may approve; self-approval is allowed).
+    The Rent Manager user needs the Receivables > Charges "Add" privilege; a permission error from RM is returned as is.
+    Check data.preview.total against the invoice before approving.
+    """
+    try:
+        specs = parse_line_specs(
+            charge_type=charge_type,
+            amount=amount,
+            transaction_date=transaction_date,
+            comment=comment,
+            reference=reference,
+            unit_id=unit_id,
+            lines_json=lines_json,
+        )
+        attribution = (
+            attribution_text(
+                requested_by,
+                approved_by,
+                agent=os.environ.get("RM_ATTRIBUTION_AGENT", "").strip() or "Lucy",
+            )
+            if attribution_enabled()
+            else None
+        )
+        prepared = prepare_create_charges(
+            client(),
+            tenant_id=tenant_id,
+            lease_id=lease_id,
+            specs=specs,
+            expected_gl_account=expected_gl_account,
+            attribution=attribution,
+            skip_duplicate_check=bool(skip_duplicate_check),
+            one_request_per_line=bool(one_request_per_line),
+        )
+        live = not dry_run
+        key, enforce_key = _idempotency(
+            idempotency_key,
+            "charge-%s-%s-%s"
+            % (
+                prepared.meta["tenant_id"],
+                prepared.meta["total"],
+                abs(hash(json.dumps(prepared.meta["lines"], sort_keys=True))) % 10000000,
+            ),
+        )
+        # A repeat of a live write that already went out is answered by guarded_write
+        # (replay or refusal), so the "already on the ledger" check steps aside for it.
+        repeat_of_sent = enforce_key and has_enforced_attempt(key)
+        problems: list[dict[str, str]] = []
+        if not skip_duplicate_check and not repeat_of_sent:
+            if prepared.exact_batch_repeats:
+                problems.append({
+                    "code": "duplicate_charge_lines",
+                    "message": "Identical lines in this request: " + "; ".join(prepared.exact_batch_repeats)
+                    + ". Remove the repeats, or set skip_duplicate_check=true if they are intended.",
+                })
+            if prepared.ledger_matches:
+                problems.append({
+                    "code": "duplicate_charge",
+                    "message": f"{len(prepared.ledger_matches)} line(s) match a charge already on the ledger "
+                    "(same charge type, amount and date). See data.possible_duplicates_on_ledger. "
+                    "Set skip_duplicate_check=true only if you are sure it is not a repeat.",
+                })
+            if prepared.duplicate_check_error:
+                problems.append({
+                    "code": "duplicate_check_failed",
+                    "message": prepared.duplicate_check_error
+                    + ". Live charges need that check; fix it or set skip_duplicate_check=true.",
+                })
+        if problems and not live:
+            prepared.preview["would_be_refused_if_live"] = problems
+        if problems and live:
+            return json.dumps(
+                {"ok": False, "error": problems[0], "data": {**prepared.preview, "dry_run": False, "problems": problems}},
+                default=str,
+            )
+        if prepared.duplicate_check_error and not live:
+            prepared.warnings.append(prepared.duplicate_check_error)
+        result = guarded_write(
+            client(),
+            action="create_charge",
+            dry_run=bool(dry_run),
+            idempotency_key=key, idempotency_enforced=enforce_key,
+            reason=reason or "create tenant charge",
+            approved_by=approved_by, requested_by=requested_by,
+            request_plan=prepared.plan,
+            meta=prepared.meta,
+        )
+        result = {**result, "preview": prepared.preview}
+        if result.get("ok") or result.get("dry_run"):
+            return _ok(result)
+        return json.dumps({"ok": False, "error": result.get("error"), "data": result}, default=str)
+    except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
 
