@@ -2,12 +2,21 @@
 
 Steve's rule for the charge tools: agents may ADD a positive charge line, and
 nothing else. No delete, no void, no reverse, no credit, no edit of an
-existing charge. The single allowed write shape is:
+existing charge. Two request shapes are allowed, and both mean the same thing
+(add new positive lines to one tenant ledger):
 
-    POST /Charges     JSON array of 1..MAX_CHARGE_LINES new charge objects
-                      (no ID / ChargeID, so RM cannot treat it as an update),
-                      no query parameters (so no saveOptions such as
-                      IgnoreHardClose can be switched on)
+    POST /Tenants/{id}/Charges   (default; the tenant in the URL is the "parent
+                                  entity" RM wants. Every line must carry
+                                  AccountID equal to {id})
+    POST /Charges                (only with AccountType "Customer" on every line)
+
+    body: JSON array of 1..MAX_CHARGE_LINES new charge objects (no ID /
+    ChargeID, so RM cannot treat it as an update), no query parameters (so no
+    saveOptions such as IgnoreHardClose can be switched on)
+
+RM refuses a bare POST /Charges with HTTP 500 "Unable to save charge. Either
+account type or parent entity or both must be set." (live, 2026-12-14, audit
+02731be9). That is why the plain shape is no longer allowed.
 
 Like close_guard, this one check is used in two places so it still holds if a
 tool forgets it:
@@ -39,13 +48,16 @@ ALLOWED_CHARGE_FIELDS = frozenset(
         "Reference",
         "UnitID",
         "PropertyID",
+        "AccountType",
     }
 )
+# The only AccountType value a tenant ledger charge may carry.
+ALLOWED_ACCOUNT_TYPES = frozenset({"Customer"})
 REQUIRED_CHARGE_FIELDS = ("AccountID", "ChargeTypeID", "Amount", "TransactionDate")
 
 CHARGE_BLOCK_MESSAGE = (
     "Blocked: the only charge write allowed from this tool is adding new, positive "
-    "charge lines with POST /Charges. Deleting, voiding, reversing, crediting or "
+    "charge lines (POST /Tenants/{id}/Charges, or POST /Charges with AccountType Customer). Deleting, voiding, reversing, crediting or "
     "editing a charge (or changing charge types) is never allowed here. Ask KP staff "
     "to do that in Rent Manager."
 )
@@ -78,7 +90,7 @@ def _is_pos_amount(value: Any) -> bool:
     return math.isfinite(float(value)) and 0 < float(value) <= MAX_LINE_AMOUNT
 
 
-def _check_line(index: int, line: Any) -> str | None:
+def _check_line(index: int, line: Any, *, parent_id: int | None = None) -> str | None:
     if not isinstance(line, dict):
         return _blocked(f"line {index} is not a JSON object")
     extra = sorted(str(k) for k in line if k not in ALLOWED_CHARGE_FIELDS)
@@ -90,6 +102,17 @@ def _check_line(index: int, line: Any) -> str | None:
     for key in ("AccountID", "ChargeTypeID", "UnitID", "PropertyID"):
         if key in line and line[key] is not None and not _is_pos_int(line[key]):
             return _blocked(f"line {index} {key} must be a positive integer")
+    if "AccountType" in line and line["AccountType"] not in ALLOWED_ACCOUNT_TYPES:
+        return _blocked(
+            f"line {index} AccountType must be one of {', '.join(sorted(ALLOWED_ACCOUNT_TYPES))}"
+        )
+    if parent_id is not None and line.get("AccountID") != parent_id:
+        return _blocked(f"line {index} AccountID must equal the tenant id {parent_id} in the URL")
+    if parent_id is None and "AccountType" not in line:
+        return _blocked(
+            f"line {index} needs AccountType, or post to /Tenants/{{id}}/Charges, "
+            "because RM refuses a charge with no account type and no parent entity"
+        )
     if not _is_pos_amount(line.get("Amount")):
         return _blocked(
             f"line {index} Amount must be a number greater than 0 and at most {MAX_LINE_AMOUNT:.2f}"
@@ -117,7 +140,12 @@ def charge_write_block_reason(
 
     if verb != "POST":
         return _blocked(f"{verb} on {path!r}")
-    if low != ["charges"]:
+    parent_id: int | None = None
+    if low == ["charges"]:
+        pass
+    elif len(low) == 3 and low[0] == "tenants" and low[2] == "charges" and segs[1].isdigit() and int(segs[1]) > 0:
+        parent_id = int(segs[1])
+    else:
         return _blocked(f"endpoint {path!r}")
     if parts.query or params:
         return _blocked("query parameters such as saveOptions are not allowed")
@@ -128,7 +156,7 @@ def charge_write_block_reason(
     if len(json_body) > MAX_CHARGE_LINES:
         return _blocked(f"more than {MAX_CHARGE_LINES} lines in one request")
     for index, line in enumerate(json_body, start=1):
-        reason = _check_line(index, line)
+        reason = _check_line(index, line, parent_id=parent_id)
         if reason:
             return reason
     return None

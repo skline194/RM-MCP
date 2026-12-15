@@ -570,7 +570,7 @@ class WriteGuardrailTests(unittest.TestCase):
                     **kw,
                 ),
                 "steps": [{
-                    "path": "/Charges",
+                    "path": "/Tenants/4162/Charges",
                     "json": [{
                         "AccountID": 4162,
                         "ChargeTypeID": 77,
