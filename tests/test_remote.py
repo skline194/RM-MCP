@@ -114,6 +114,29 @@ class TransportSwitchTests(unittest.TestCase):
         run.assert_not_called()
         http.assert_called_once_with(server.mcp)
 
+    def test_remote_tool_list_has_create_charge_and_other_exclusions_unchanged(self):
+        from rm_mcp import server
+
+        names = {t.name for t in server.mcp._tool_manager.list_tools()}
+        remote_names = names - remote.REMOTE_EXCLUDED_TOOLS
+        self.assertIn("rm_create_charge", remote_names)
+        self.assertIn("rm_list_charge_types", remote_names)
+        # Exactly these stay withheld in remote mode. Adding to or removing from this set is a decision for Steve.
+        expected_excluded = {
+            "rm_search_bills", "rm_get_bill", "rm_list_gl_accounts", "rm_create_vendor_bill",
+            "rm_attach_bill_file", "rm_update_vendor_bill",
+            "rm_list_credit_cards", "rm_get_credit_card_transaction", "rm_create_credit_card_transaction",
+            "rm_attach_credit_card_file", "rm_update_credit_card_transaction",
+            "rm_list_banks", "rm_get_check", "rm_create_check", "rm_attach_check_file", "rm_update_check",
+            "rm_upload_unit_image", "rm_upload_history_attachment", "rm_attach_vendor_file",
+            "rm_attach_work_order_photo",
+        }
+        self.assertEqual(set(remote.REMOTE_EXCLUDED_TOOLS), expected_excluded)
+        self.assertEqual(len(remote_names), 58)
+        # Still no delete/void/close tools anywhere.
+        for n in names:
+            self.assertFalse(any(w in n.lower() for w in ("delete", "void", "close")), n)
+
     def test_stdio_tool_set_untouched_by_import(self):
         from rm_mcp import server
 
