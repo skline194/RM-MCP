@@ -266,18 +266,11 @@ def _request_fingerprint(request_plan: list[dict[str, Any]]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _idempotency_decision(
-    events: list[dict[str, Any]],
-    key: str,
-    fingerprint: str,
-) -> tuple[str, dict[str, Any] | None]:
-    """Decide whether an explicit key may be sent.
+def _key_outcome(events: list[dict[str, Any]], key: str) -> tuple[str, dict[str, Any]] | None:
+    """Where an explicit idempotency_key stands: None (free), ("pending", ev) or ("done", ev).
 
-    Returns (free|replay|conflict|uncertain, matching event).
-    Only enforced records count. Dry runs never write those.
-    A failed attempt (nothing left in flight) releases the key.
-    A pending record with no later committed/partial/failed outcome blocks
-    a resend: the earlier process may have died after Rent Manager accepted.
+    Only enforced records count. A "failed" record after the pending one means RM refused
+    the write and nothing was saved, so the key is free again.
     """
     outcome: tuple[str, dict[str, Any]] | None = None
     for event in events:
@@ -293,6 +286,23 @@ def _idempotency_decision(
         elif result == "failed":
             if outcome and outcome[0] == "pending":
                 outcome = None
+    return outcome
+
+
+def _idempotency_decision(
+    events: list[dict[str, Any]],
+    key: str,
+    fingerprint: str,
+) -> tuple[str, dict[str, Any] | None]:
+    """Decide whether an explicit key may be sent.
+
+    Returns (free|replay|conflict|uncertain, matching event).
+    Only enforced records count. Dry runs never write those.
+    A failed attempt (nothing left in flight) releases the key.
+    A pending record with no later committed/partial/failed outcome blocks
+    a resend: the earlier process may have died after Rent Manager accepted.
+    """
+    outcome = _key_outcome(events, key)
     if outcome is None:
         return "free", None
     kind, event = outcome
@@ -306,6 +316,8 @@ def _idempotency_decision(
 def has_enforced_attempt(key: str) -> bool:
     """True when an explicit idempotency_key already has a pending, committed or partial live write.
 
+    A key whose last attempt "failed" (RM refused it, nothing saved) is free again: False.
+
     Tools use this to let guarded_write replay (or refuse) a repeat instead of
     stopping it earlier with a "this already exists" check.
     """
@@ -316,12 +328,7 @@ def has_enforced_attempt(key: str) -> bool:
         events = _load_events(resolve_audit_path())
     except Exception:  # noqa: BLE001
         return False
-    return any(
-        str(e.get("idempotency_key") or "") == key
-        and e.get("idempotency_enforced")
-        and e.get("result") in {"pending", "committed", "partial"}
-        for e in events
-    )
+    return _key_outcome(events, key) is not None
 
 
 def _iter_dicts(value: Any) -> Iterator[dict[str, Any]]:

@@ -3114,6 +3114,7 @@ def rm_create_charge(
     expected_gl_account: str = "",
     skip_duplicate_check: bool = False,
     one_request_per_line: bool = False,
+    post_route: str = "tenant",
     dry_run: bool = True,
     idempotency_key: str = "",
     reason: str = "",
@@ -3135,6 +3136,10 @@ def rm_create_charge(
     expected_gl_account: optional GL number or id (e.g. "4506") that the charge type must post to; refuses on mismatch.
     skip_duplicate_check: by default a live write is refused when the ledger already has a charge with the same
     type, amount and date, or a line repeats exactly. one_request_per_line: use if RM rejects a multi-line batch.
+    post_route: leave it alone. "tenant" (default) posts to /Tenants/{id}/Charges, which gives RM the parent entity
+    it requires. "charges_account_type" posts to /Charges with AccountType Customer; use it only if RM rejects the
+    default route with the same "account type or parent entity" error. A failed attempt saves nothing and does not use
+    up the idempotency_key.
 
     DEFAULT dry_run=true: validates everything (tenant, lease, unit, charge types, amounts, dates) and returns
     data.preview with each line, the GL account, and the total. Nothing is sent.
@@ -3170,6 +3175,7 @@ def rm_create_charge(
             attribution=attribution,
             skip_duplicate_check=bool(skip_duplicate_check),
             one_request_per_line=bool(one_request_per_line),
+            post_route=post_route,
         )
         live = not dry_run
         key, enforce_key = _idempotency(

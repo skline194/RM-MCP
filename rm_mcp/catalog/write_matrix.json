@@ -234,7 +234,7 @@
   "implemented": {
     "rm_attach_vendor_file": "implemented_guarded_dry_run_default_2026-09-27",
     "rm_add_note_vendor": "implemented_guarded_2026-09-27",
-    "rm_create_charge": "implemented_guarded_dry_run_default_2026-12-14_not_live_add_only_charge_guard",
+    "rm_create_charge": "implemented_guarded_dry_run_default_2026-12-14_bare_POST_Charges_failed_live_500_now_POST_Tenants_id_Charges_not_yet_live_verified_add_only_charge_guard",
     "rm_list_charge_types": "implemented_read_2026-12-14_not_live_probed",
     "rm_create_credit_card_transaction": "implemented_guarded_dry_run_default_2026-10-29_not_live",
     "rm_attach_credit_card_file": "implemented_guarded_dry_run_default_2026-10-29_not_live",

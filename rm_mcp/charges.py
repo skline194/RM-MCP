@@ -10,23 +10,42 @@ Two tools sit on this module (see server.py):
 Rent Manager call patterns (RM 12 API help; "live" means seen working against
 Kline's RM, "docs" means only the published API help backs it):
 
-  GET  /ChargeTypes?filters=Name,eq,CODE&embeds=GLAccount   docs: one call gives
-       ChargeTypeID, Name, Description, GLAccountID and GLAccount{Reference,Name}.
-       Fallback if RM rejects the embed (400/404/500 that is not a permission
-       error): GET /ChargeTypes then one GET /GLAccounts and join in Python.
+  GET  /ChargeTypes?filters=Name,eq,CODE&fields=...&embeds=GLAccount
+       First choice. RM's API help says a field that is embedded must also be
+       listed in fields, and a bare GET /ChargeTypes returned only ChargeTypeID,
+       Name and Description on Kline's RM (live, 2026-12-14: GLAccountID, IsActive
+       and the GLAccount embed all came back empty for every charge type). So
+       fields is always sent, naming GLAccountID, IsActive and GLAccount.
+       Then, only for what is still missing, in this order:
+       1. GET /GLAccounts (one call) joined by GLAccountID (Reference is the GL number),
+       2. GET /ChargeTypes/{id}?fields=...&embeds=GLAccount for rows RM sent no GLAccountID for,
+       3. GET /GLAccounts?filters=Reference,eq,N then GET /ChargeTypes?filters=
+          ChargeTypeID,eq,ID;GLAccountID,eq,GLID, which proves a charge type posts
+          to GL N even when RM will not return its GLAccountID (expected_gl_account only).
+       If RM rejects the fields/embed call (400/404/500 that is not a permission
+       error) the simpler calls are tried: fields without the embed, then a bare
+       GET /ChargeTypes. Permission errors are always raised, never worked around.
   GET  /Tenants?filters=TenantID,eq,N&embeds=Leases          live (rm_tenant_detail)
   GET  /Leases?filters=LeaseID,eq,N                          live (rm_lease_detail)
   GET  /Units?filters=UnitID,eq,N                            live (rm_unit_detail)
   GET  /Charges?filters=AccountID,eq,N;ChargeTypeID,eq,M     live (rm_list_open_charges
        uses AccountID); used to spot an identical charge already on the ledger.
-  POST /Charges  body = JSON array of ChargeModel            docs: "Save a
-       collection of items". One request for the whole batch is the first
-       choice. If RM rejects a multi-line array, call again with
-       one_request_per_line=true (one POST per line; a failure part way is
-       reported as a partial write by guarded_write).
-       AccountID is the TenantID. AccountType is a read-only field in the RM
-       model, so it is not sent. No saveOptions are ever sent, so a hard-closed
-       period or a missing privilege shows up as an RM error, not a bypass.
+  POST /Tenants/{TenantID}/Charges  body = JSON array of ChargeModel
+       docs: "Tenants Charges Save: Updates or Adds Tenant Charges". This is the
+       default (post_route="tenant"). A bare POST /Charges failed live with HTTP 500
+       BusinessRuleException "Unable to save charge. Either account type or parent
+       entity or both must be set." (audit 02731be9, 2026-12-14). The ChargeModel
+       has no ParentID/ParentType field, and its AccountType is marked Read Only in
+       RM's help, so the tenant in the URL is the documented way to give RM the
+       parent entity. AccountID in the body is the same TenantID.
+  POST /Charges  with AccountType "Customer" on each line  post_route="charges_account_type"
+       Kept as a switch in case RM only honors AccountType. Not live-verified:
+       the help lists AccountType as Read Only and does not list its enum values.
+  One request for the whole batch is the first choice. If RM rejects a
+       multi-line array, call again with one_request_per_line=true (one POST per
+       line; a failure part way is reported as a partial write by guarded_write).
+       No saveOptions are ever sent, so a hard-closed period or a missing
+       privilege shows up as an RM error, not a bypass.
 
 Nothing here deletes, voids, reverses, credits or edits a charge.
 """
@@ -235,8 +254,8 @@ def parse_line_specs(
 def normalize_charge_type(raw: dict[str, Any], gl_by_id: dict[int, dict[str, Any]] | None = None) -> dict[str, Any]:
     gl = raw.get("GLAccount") if isinstance(raw.get("GLAccount"), dict) else None
     gl_id = raw.get("GLAccountID")
-    if gl is None and gl_by_id and gl_id is not None:
-        gl = gl_by_id.get(int(gl_id))
+    if (gl is None or gl.get("Reference") in (None, "")) and gl_by_id and gl_id is not None:
+        gl = gl_by_id.get(int(gl_id)) or gl
     gl = gl or {}
     if gl_id is None:
         gl_id = gl.get("GLAccountID")
@@ -247,6 +266,7 @@ def normalize_charge_type(raw: dict[str, Any], gl_by_id: dict[int, dict[str, Any
         "gl_account_id": gl_id,
         "gl_account_number": gl.get("Reference"),
         "gl_account_name": gl.get("Name"),
+        "gl_account_resolved": gl.get("Reference") not in (None, ""),
         "is_active": raw.get("IsActive"),
         "is_cam": raw.get("IsCam"),
         "default_amount": raw.get("DefaultAmount"),
@@ -268,42 +288,158 @@ def _load_gl_map(client: Any) -> dict[int, dict[str, Any]]:
     }
 
 
+CHARGE_TYPE_FIELDS = "ChargeTypeID,Name,Description,GLAccountID,DefaultAmount,IsProrated,IsCam,IsActive"
+INSTANCE_FALLBACK_MAX = 5
+GL_PROOF_MAX_IDS = 5
+
+
+def _soft_rejection(exc: RMError) -> bool:
+    """True when RM said the request shape is wrong (not a permission problem)."""
+    return not is_permission_error(exc) and getattr(exc, "status", None) in (400, 404, 500)
+
+
+def _gl_row(raw: dict[str, Any]) -> bool:
+    gl = raw.get("GLAccount")
+    return isinstance(gl, dict) and gl.get("Reference") not in (None, "")
+
+
+def _read_charge_types(
+    client: Any, filters: str | None, max_pages: int
+) -> tuple[Any, str, list[str]]:
+    """Combined call first, then simpler ones. Returns (rows, label of the call that worked, notes)."""
+    attempts = [
+        ("fields+embeds=GLAccount (one call)", {"fields": CHARGE_TYPE_FIELDS + ",GLAccount", "embeds": "GLAccount"}),
+        ("fields only", {"fields": CHARGE_TYPE_FIELDS}),
+        ("no fields or embeds", {}),
+    ]
+    notes: list[str] = []
+    last: RMError | None = None
+    for label, extra in attempts:
+        try:
+            rows = client.get_all("/ChargeTypes", filters=filters, pagesize=200, max_pages=max_pages, **extra)
+            return rows, label, notes
+        except RMError as exc:
+            if not _soft_rejection(exc):
+                raise
+            last = exc
+            notes.append(f"{label} was rejected with HTTP {getattr(exc, 'status', '?')}")
+    assert last is not None
+    raise last
+
+
 def fetch_charge_types(
     client: Any,
     *,
     code: str | None = None,
     charge_type_id: int | None = None,
     max_pages: int = 5,
+    instance_fallback_max: int = INSTANCE_FALLBACK_MAX,
 ) -> tuple[list[dict[str, Any]], Any, str]:
     """Charge types with GL account. Returns (rows, source for truncation meta, call pattern used).
 
-    First choice is one call with embeds=GLAccount. If RM rejects the embed with a
-    non-permission error, read /ChargeTypes plainly and join /GLAccounts in Python.
-    Permission errors (401/403/405/privilege text) are raised, never worked around.
+    First choice is one call that names its fields and embeds=GLAccount. Anything still
+    missing is filled with simple calls: /GLAccounts joined by GLAccountID, then
+    /ChargeTypes/{id} for the few rows RM sent no GLAccountID for. Permission errors
+    (401/403/405/privilege text) are raised, never worked around.
     """
     filters = None
     if charge_type_id is not None:
         filters = f"ChargeTypeID,eq,{int(charge_type_id)}"
     elif code:
         filters = f"Name,eq,{sanitize_filter_text(code)}"
-    pattern = "GET /ChargeTypes?embeds=GLAccount (one call)"
-    try:
-        rows = client.get_all("/ChargeTypes", filters=filters, embeds="GLAccount", pagesize=200, max_pages=max_pages)
-    except RMError as exc:
-        if is_permission_error(exc) or getattr(exc, "status", None) not in (400, 404, 500):
-            raise
-        rows = client.get_all("/ChargeTypes", filters=filters, pagesize=200, max_pages=max_pages)
-        pattern = (
-            f"GET /ChargeTypes + GET /GLAccounts joined in Python "
-            f"(embeds=GLAccount was rejected with HTTP {getattr(exc, 'status', '?')})"
-        )
+    rows, label, notes = _read_charge_types(client, filters, max_pages)
+    pattern = f"GET /ChargeTypes {label}"
+    if notes:
+        pattern += " (" + "; ".join(notes) + ")"
     dict_rows = [r for r in rows if isinstance(r, dict)]
     gl_map: dict[int, dict[str, Any]] | None = None
-    if any(not isinstance(r.get("GLAccount"), dict) and r.get("GLAccountID") is not None for r in dict_rows):
+    if any(not _gl_row(r) and r.get("GLAccountID") is not None for r in dict_rows):
         gl_map = _load_gl_map(client)
-        if "joined in Python" not in pattern:
-            pattern += " + GET /GLAccounts for rows the embed left bare"
-    return [normalize_charge_type(r, gl_map) for r in dict_rows], rows, pattern
+        pattern += " + GET /GLAccounts joined on GLAccountID"
+    bare = [r for r in dict_rows if r.get("GLAccountID") is None and not _gl_row(r) and r.get("ChargeTypeID") is not None]
+    if bare and len(bare) <= instance_fallback_max:
+        filled = 0
+        for r in bare:
+            try:
+                one = client.get_all(
+                    f"/ChargeTypes/{int(r['ChargeTypeID'])}",
+                    fields=CHARGE_TYPE_FIELDS + ",GLAccount",
+                    embeds="GLAccount",
+                    pagesize=5,
+                    max_pages=1,
+                )
+            except RMError as exc:
+                if not _soft_rejection(exc):
+                    raise
+                continue
+            one = [x for x in one if isinstance(x, dict)]
+            if one and (one[0].get("GLAccountID") is not None or _gl_row(one[0])):
+                r.update({k: v for k, v in one[0].items() if v is not None})
+                filled += 1
+        if filled:
+            pattern += f" + GET /ChargeTypes/{{id}} for {filled} row(s) the list left without a GL"
+            if any(not _gl_row(r) and r.get("GLAccountID") is not None for r in dict_rows) and gl_map is None:
+                gl_map = _load_gl_map(client)
+                pattern += " + GET /GLAccounts joined on GLAccountID"
+    out = [normalize_charge_type(r, gl_map) for r in dict_rows]
+    unresolved = [r.get("code") for r in out if not r.get("gl_account_resolved")]
+    if unresolved and len(out) <= 10:
+        pattern += f" | GL account NOT returned by RM for: {', '.join(str(c) for c in unresolved)}"
+    elif unresolved:
+        pattern += f" | GL account NOT returned by RM for {len(unresolved)} of {len(out)} rows"
+    return out, rows, pattern
+
+
+def prove_charge_type_gl(client: Any, charge_type_id: int, expected: str) -> dict[str, Any] | None:
+    """Last resort when RM will not return a charge type's GLAccountID: ask RM with filters.
+
+    GET /GLAccounts?filters=Reference,eq,EXPECTED (and GLAccountID,eq,EXPECTED when it is
+    numeric) gives candidate GL accounts; GET /ChargeTypes?filters=ChargeTypeID,eq,ID;
+    GLAccountID,eq,GLID returns the row only when the charge type really posts there.
+    Returns {"gl_account_id", "gl_account_number", "gl_account_name"} when proven, else None.
+    Permission errors are raised.
+    """
+    want = str(expected or "").strip()
+    if not want:
+        return None
+    candidates: dict[int, dict[str, Any]] = {}
+    # The GL number (Reference) is what people quote. Only when no account has that number is the
+    # value tried as a GLAccountID, so a number is never mistaken for an unrelated id.
+    queries = [f"Reference,eq,{sanitize_filter_text(want)}"]
+    if want.isdigit():
+        queries.append(f"GLAccountID,eq,{int(want)}")
+    for filt in queries:
+        try:
+            rows = client.get_all("/GLAccounts", filters=filt, fields="GLAccountID,Name,Reference,IsActive", pagesize=20, max_pages=1)
+        except RMError as exc:
+            if not _soft_rejection(exc):
+                raise
+            continue
+        for r in rows:
+            if isinstance(r, dict) and r.get("GLAccountID") is not None:
+                candidates[int(r["GLAccountID"])] = r
+        if candidates:
+            break
+    for gl_id, gl in list(candidates.items())[:GL_PROOF_MAX_IDS]:
+        try:
+            hit = client.get_all(
+                "/ChargeTypes",
+                filters=f"ChargeTypeID,eq,{int(charge_type_id)};GLAccountID,eq,{gl_id}",
+                fields="ChargeTypeID,Name",
+                pagesize=5,
+                max_pages=1,
+            )
+        except RMError as exc:
+            if not _soft_rejection(exc):
+                raise
+            continue
+        if any(isinstance(x, dict) and str(x.get("ChargeTypeID")) == str(int(charge_type_id)) for x in hit):
+            return {
+                "gl_account_id": gl_id,
+                "gl_account_number": gl.get("Reference"),
+                "gl_account_name": gl.get("Name"),
+            }
+    return None
 
 
 def match_charge_types(rows: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
@@ -489,13 +625,31 @@ def attribution_comment(comment: str, attribution: str | None, warnings: list[st
     return f"{comment}{tail}"
 
 
+POST_ROUTES = ("tenant", "charges_account_type")
+ACCOUNT_TYPE_TENANT = "Customer"
+
+
+def parse_post_route(value: Any) -> str:
+    route = str(value or "").strip().lower() or "tenant"
+    if route not in POST_ROUTES:
+        raise ValueError(f"post_route must be one of {', '.join(POST_ROUTES)} (got {value!r})")
+    return route
+
+
 def build_create_charges_plan(
     *,
     account_id: int,
     lines: list[dict[str, Any]],
     one_request_per_line: bool = False,
+    post_route: str = "tenant",
 ) -> list[dict[str, Any]]:
-    """POST /Charges plan. lines hold final values (see prepare_create_charges)."""
+    """POST plan. lines hold final values (see prepare_create_charges).
+
+    post_route "tenant" (default): POST /Tenants/{account_id}/Charges, so the URL carries the
+    parent entity RM insists on. post_route "charges_account_type": POST /Charges with
+    AccountType "Customer" on every line.
+    """
+    route = parse_post_route(post_route)
     bodies: list[dict[str, Any]] = []
     for line in lines:
         body: dict[str, Any] = {
@@ -506,21 +660,30 @@ def build_create_charges_plan(
             "UnitID": int(line["unit_id"]),
             "Comment": line["comment_sent"],
         }
+        if route == "charges_account_type":
+            body["AccountType"] = ACCOUNT_TYPE_TENANT
         if line.get("property_id"):
             body["PropertyID"] = int(line["property_id"])
         if line.get("reference"):
             body["Reference"] = str(line["reference"])[:REFERENCE_MAX]
         bodies.append(body)
-    notes = [
-        "Add new charges to a tenant ledger (AccountID is the TenantID)",
-        "No saveOptions are sent: a hard-closed period or missing privilege returns an RM error",
-    ]
+    if route == "tenant":
+        path = f"/Tenants/{int(account_id)}/Charges"
+        notes = [
+            "Add new charges to a tenant ledger: the tenant in the URL is the parent entity (AccountID is the same TenantID)",
+        ]
+    else:
+        path = "/Charges"
+        notes = [
+            "Add new charges to a tenant ledger with AccountType Customer (AccountID is the TenantID)",
+        ]
+    notes.append("No saveOptions are sent: a hard-closed period or missing privilege returns an RM error")
     if one_request_per_line:
         return [
-            {"method": "POST", "path": "/Charges", "json_body": [b], "notes": notes + [f"line {i} of {len(bodies)}"]}
+            {"method": "POST", "path": path, "json_body": [b], "notes": notes + [f"line {i} of {len(bodies)}"]}
             for i, b in enumerate(bodies, start=1)
         ]
-    return [{"method": "POST", "path": "/Charges", "json_body": bodies, "notes": notes + ["one batch request"]}]
+    return [{"method": "POST", "path": path, "json_body": bodies, "notes": notes + ["one batch request"]}]
 
 
 # ---------------------------------------------------------------- duplicates
@@ -607,6 +770,7 @@ def prepare_create_charges(
     attribution: str | None = None,
     skip_duplicate_check: bool = False,
     one_request_per_line: bool = False,
+    post_route: str = "tenant",
     today: date | None = None,
 ) -> Prepared:
     """Validate everything and build the plan. Reads only; nothing is written here.
@@ -614,6 +778,7 @@ def prepare_create_charges(
     Raises ValueError for anything the caller must fix. RM permission errors propagate.
     """
     today = today or date.today()
+    post_route = parse_post_route(post_route)
     account = resolve_account(client, tenant_id, lease_id)
     warnings = list(account.warnings)
     unit_choice = pick_units(account, [s.unit_id for s in specs])
@@ -624,10 +789,32 @@ def prepare_create_charges(
         label = f"line {spec.index}"
         ctype = resolve_charge_type(client, spec.charge_type, type_cache)
         if expected_gl_account and not gl_matches(ctype, expected_gl_account):
-            raise ValueError(
-                f"{label}: charge type {ctype['code']} posts to GL {ctype.get('gl_account_number')} "
-                f"(id {ctype.get('gl_account_id')}), not the expected {expected_gl_account!r}"
-            )
+            if not ctype.get("gl_account_resolved"):
+                # RM would not say which GL account number this charge type posts to. Ask it with filters instead.
+                proven = prove_charge_type_gl(client, int(ctype["charge_type_id"]), expected_gl_account)
+                if proven:
+                    ctype.update(proven)
+                    ctype["gl_account_resolved"] = True
+                    ctype["lookup_pattern"] += " | GL confirmed with GET /GLAccounts?Reference + GET /ChargeTypes?ChargeTypeID;GLAccountID filter"
+                else:
+                    raise ValueError(
+                        f"{label}: could not read which GL account charge type {ctype['code']} posts to "
+                        f"(Rent Manager returned no GLAccountID and the filter check did not confirm "
+                        f"{expected_gl_account!r}), so expected_gl_account cannot be checked. Nothing was sent"
+                    )
+            else:
+                raise ValueError(
+                    f"{label}: charge type {ctype['code']} posts to GL {ctype.get('gl_account_number')} "
+                    f"(id {ctype.get('gl_account_id')}), not the expected {expected_gl_account!r}"
+                )
+        if not ctype.get("gl_account_resolved") and not expected_gl_account:
+            note = f"charge type {ctype['code']}: Rent Manager did not return its GL account (pass expected_gl_account to have it checked)"
+            if note not in warnings:
+                warnings.append(note)
+        if ctype.get("is_active") is None:
+            note = f"charge type {ctype['code']}: Rent Manager did not say whether it is active"
+            if note not in warnings:
+                warnings.append(note)
         choice = unit_choice[spec.index]
         unit_raw = lookup_unit(client, choice["unit_id"], unit_cache)
         lease = choice["lease"]
@@ -681,6 +868,7 @@ def prepare_create_charges(
         account_id=account.tenant_id,
         lines=final_lines,
         one_request_per_line=one_request_per_line,
+        post_route=post_route,
     )
     patterns = sorted({t["lookup_pattern"] for t in type_cache.values()})
     preview = {
@@ -689,7 +877,10 @@ def prepare_create_charges(
         "line_count": len(final_lines),
         "total": f"{total:.2f}",
         "lines": [{k: v for k, v in ln.items()} for ln in final_lines],
-        "request_style": "one POST /Charges per line" if one_request_per_line else "one POST /Charges for the whole batch",
+        "request_style": (
+            f"one POST {plan[0]['path']} per line" if one_request_per_line else f"one POST {plan[0]['path']} for the whole batch"
+        ),
+        "post_route": post_route,
         "duplicate_check": dup_state,
         "possible_duplicates_on_ledger": ledger,
         "repeated_lines_in_request": exact,
@@ -720,6 +911,7 @@ def prepare_create_charges(
         ],
         "duplicate_check": dup_state,
         "request_style": preview["request_style"],
+        "post_route": post_route,
         "kind": "tenant_charge_create",
     }
     return Prepared(plan, preview, meta, warnings, exact, ledger, dup_error)
