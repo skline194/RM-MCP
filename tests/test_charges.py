@@ -157,8 +157,10 @@ class ChargeGuardTests(unittest.TestCase):
             client.request("POST", "/Charges", json_body=[{**self.LINE, "Amount": -1}])
         self.assertEqual(calls, [])
 
-    def test_remote_withholds_the_write_but_not_the_lookup(self) -> None:
-        self.assertIn("rm_create_charge", remote.FINANCIAL_TOOLS)
+    def test_remote_offers_both_charge_tools(self) -> None:
+        # Steve approved exposing rm_create_charge remotely on 2026-12-14.
+        self.assertNotIn("rm_create_charge", remote.FINANCIAL_TOOLS)
+        self.assertNotIn("rm_create_charge", remote.REMOTE_EXCLUDED_TOOLS)
         self.assertNotIn("rm_list_charge_types", remote.REMOTE_EXCLUDED_TOOLS)
 
 

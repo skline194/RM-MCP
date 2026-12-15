@@ -58,6 +58,10 @@ DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024
 
 # Never registered in remote mode. Lucy's role cannot post money anyway; this
 # makes it impossible from the remote endpoint even if RM permissions change.
+# rm_create_charge (add-only tenant ledger charges) is deliberately NOT here: Steve
+# approved exposing it remotely on 2026-12-14. It keeps every guardrail (dry run by
+# default, requested_by + approved_by, charge_guard add-only POST /Charges, duplicate
+# check, audit log). Nothing else was opened up.
 FINANCIAL_TOOLS = frozenset(
     {
         # vendor bills / GL
@@ -79,8 +83,6 @@ FINANCIAL_TOOLS = frozenset(
         "rm_create_check",
         "rm_attach_check_file",
         "rm_update_check",
-        # tenant ledger charges (posting money). rm_list_charge_types is a read and stays available.
-        "rm_create_charge",
     }
 )
 # These take `file_path` on the server's own disk. A remote caller has no files
