@@ -10,7 +10,7 @@ Rent Manager MCP server for Kline Properties agents.
 Registered in OpenClaw as `rent-manager`.
 
 ## Design rules
-- **Lazy auth** + shared on-disk token cache (about 10 logins per day; a cached token is reused until Rent Manager rejects it)
+- **Lazy auth** + shared on-disk token cache (Rent Manager allows 10 simultaneous logins; a cached token is reused until Rent Manager rejects it; no local login cap, only a 60 s pause after RM says its limit is reached)
 - **Coarse RM filters + Python join/filter/sort** (avoid clever fragile RM query syntax)
 - **Normalize** all outputs to stable DTOs
 - Account supports guarded writes (create WO/task, update WO via upsert, UDF, history notes). Some methods still 405 (PATCH/PUT WO, entity `/History` POST).

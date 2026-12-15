@@ -311,7 +311,7 @@ class TokenAuthTests(unittest.TestCase):
         self.assertEqual(self.transport.auth_calls, 0)
         self.assertEqual(self.transport.api_calls, 2)
 
-    def test_login_limit_message_is_daily(self) -> None:
+    def test_login_limit_message_is_pause_not_daily(self) -> None:
         self.transport.on_api = lambda method, url, **kwargs: FakeResponse(401, "no token")
         self.transport.on_auth = lambda url, **kwargs: FakeResponse(
             400,
@@ -321,12 +321,19 @@ class TokenAuthTests(unittest.TestCase):
             self.make_client().request("GET", "/Properties")
 
         message = str(caught.exception)
-        self.assertIn("per day", message)
-        self.assertNotIn("15 min", message)
-        self.assertNotIn("~15", message)
+        self.assertIn("login limit hit", message)
+        self.assertIn("Pausing", message)
+        self.assertNotIn("per day", message)
+        self.assertNotIn("tomorrow", message)
         self.assertNotIn(PASSWORD, message)
         self.assertEqual(self.transport.auth_calls, 1)
         self.assertEqual(self.transport.api_calls, 1)
+
+        # Within the cool-down a second call (new client, same cache) does not ask RM again.
+        with self.assertRaises(RMAuthError) as again:
+            self.make_client().request("GET", "/Properties")
+        self.assertIn("Not asking for another key", str(again.exception))
+        self.assertEqual(self.transport.auth_calls, 1)
 
     def test_status_tools_do_not_login_when_no_token_is_cached(self) -> None:
         self.assertFalse(self.cache_path.exists())
@@ -344,7 +351,8 @@ class TokenAuthTests(unittest.TestCase):
         self.assertEqual(status["token_length"], 0)
         self.assertIn("does not log in", status["error"])
         notes = " ".join(status["notes"]).lower()
-        self.assertIn("per day", notes)
+        self.assertIn("simultaneous", notes)
+        self.assertNotIn("per day", notes)
         self.assertNotIn("wait", notes)
         self.assertNotIn("concurrent", notes)
 

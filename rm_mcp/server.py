@@ -465,7 +465,7 @@ def rm_auth_status() -> str:
     """Report the cached Rent Manager token. Does not log in or call the API.
 
     A missing token is reported as such. The next real tool call logs in once
-    if Rent Manager requires it. This check never spends a daily login.
+    if Rent Manager requires it. This check never spends a login.
     """
     try:
         return _ok(client().auth_status())
@@ -1476,7 +1476,7 @@ def rm_whoami_capabilities() -> str:
     """Probe which key read endpoints respond, using a cached token only.
 
     Does not log in. If no token is cached, probes are skipped so this check
-    cannot spend one of the 10 daily AuthorizeUser logins. Does not attempt writes.
+    cannot spend an AuthorizeUser login. Does not attempt writes.
     """
     try:
         c = client()

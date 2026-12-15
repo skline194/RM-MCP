@@ -52,55 +52,93 @@ def _lock_path() -> Path:
     return TOKEN_CACHE_PATH.with_name(TOKEN_CACHE_PATH.name + ".lock")
 
 
-# Rent Manager allows 10 AuthorizeUser logins a day. This process-shared budget
-# (a counter beside the token cache, updated under the cache lock) refuses a
-# login before it is sent once the day's budget is used, leaving headroom for
-# other clients and manual work. Days are UTC dates.
-DEFAULT_MAX_LOGINS_PER_DAY = 8
+# Rent Manager allows 10 simultaneous logins; a slot frees when a login expires
+# (about 15 minutes idle, 24 hours at most). This client keeps NO login limit of
+# its own and never refuses a login because of a count. It only keeps two small
+# facts beside the token cache (updated under the cache lock, shared by all
+# processes using that cache):
+#   - count: logins Rent Manager actually granted today (UTC date). Information only.
+#   - limit_until: set when Rent Manager itself says its login limit is reached.
+#     For a short cool-down no process asks for another key, so a burst of tool
+#     calls cannot hammer RM. It is not a daily lockout: the next login after
+#     the cool-down goes to RM, which decides.
+LIMIT_COOLDOWN_SECONDS = 60.0
 
 
 def _login_budget_path() -> Path:
     return TOKEN_CACHE_PATH.with_name(TOKEN_CACHE_PATH.name + ".logins.json")
 
 
-def _max_logins_per_day() -> int:
-    raw = os.environ.get("RM_MAX_LOGINS_PER_DAY", "").strip()
-    try:
-        value = int(raw) if raw else DEFAULT_MAX_LOGINS_PER_DAY
-    except ValueError:
-        value = DEFAULT_MAX_LOGINS_PER_DAY
-    return max(0, min(value, 10))
-
-
-def _claim_login_slot() -> int:
-    """Count one login attempt for today. Caller holds the cache lock.
-
-    Raises RMAuthError, without contacting Rent Manager, when today's budget is used.
-    """
+def _read_login_state() -> dict[str, Any]:
+    """Return {"date", "count", "limit_until"} for today (UTC). Never raises."""
     today = datetime.now(timezone.utc).date().isoformat()
-    path = _login_budget_path()
     count = 0
+    limit_until = 0.0
     try:
-        data = json.loads(path.read_text())
-        if isinstance(data, dict) and data.get("date") == today:
-            count = int(data.get("count") or 0)
-    except (OSError, ValueError):
-        count = 0
-    limit = _max_logins_per_day()
-    if count >= limit:
-        raise RMAuthError(
-            f"Local RM login budget used ({count}/{limit} today, UTC). Not calling AuthorizeUser; "
-            "Rent Manager allows 10 logins a day. Raise RM_MAX_LOGINS_PER_DAY only if you are sure."
-        )
+        data = json.loads(_login_budget_path().read_text())
+        if isinstance(data, dict):
+            if data.get("date") == today:
+                count = int(data.get("count") or 0)
+            limit_until = float(data.get("limit_until") or 0.0)
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"date": today, "count": count, "limit_until": limit_until}
+
+
+def _write_login_state(state: dict[str, Any]) -> None:
+    path = _login_budget_path()
     path.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {"date": state["date"], "count": state["count"]}
+    if state.get("limit_until"):
+        payload["limit_until"] = state["limit_until"]
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps({"date": today, "count": count + 1}))
+    tmp.write_text(json.dumps(payload))
     try:
         os.chmod(tmp, 0o600)
     except OSError:
         pass
     os.replace(tmp, path)
-    return count + 1
+
+
+def logins_granted_today() -> int:
+    """Logins Rent Manager granted today (UTC). Information only."""
+    return int(_read_login_state()["count"])
+
+
+def limit_cooldown_seconds_left() -> float:
+    """Seconds left in the pause after RM said its login limit was reached (0 if none)."""
+    return max(0.0, float(_read_login_state()["limit_until"]) - time.time())
+
+
+def _check_limit_cooldown() -> None:
+    """Raise, without contacting Rent Manager, while a recent RM limit signal is cooling down.
+
+    Caller holds the cache lock. This is a pause of at most LIMIT_COOLDOWN_SECONDS,
+    not a count-based cap.
+    """
+    left = limit_cooldown_seconds_left()
+    if left > 0:
+        raise RMAuthError(
+            "Rent Manager recently said its login limit is reached (it allows 10 logins at once). "
+            f"Not asking for another key for about {int(left) + 1} more seconds; "
+            "a slot frees when an existing login expires. Do not retry in a loop."
+        )
+
+
+def _record_login_granted() -> int:
+    """Count one login that Rent Manager granted. Caller holds the cache lock."""
+    state = _read_login_state()
+    state["count"] += 1
+    state["limit_until"] = 0.0  # RM just granted one, so any earlier limit signal is stale
+    _write_login_state(state)
+    return state["count"]
+
+
+def _record_limit_signal() -> None:
+    """Remember that RM said its login limit is reached. Caller holds the cache lock."""
+    state = _read_login_state()
+    state["limit_until"] = time.time() + LIMIT_COOLDOWN_SECONDS
+    _write_login_state(state)
 
 
 @contextmanager
@@ -344,7 +382,7 @@ class RMClient:
 
     def _mint_token(self) -> str:
         """POST /Authentication/AuthorizeUser a single time. Caller holds the lock."""
-        _claim_login_slot()
+        _check_limit_cooldown()
         payload = {
             # RM expects UserName (camel N), not Username
             "UserName": self.creds["username"],
@@ -359,9 +397,11 @@ class RMClient:
         if r.status_code != 200:
             msg = r.text[:400]
             if "maximum number of times" in msg.lower():
+                _record_limit_signal()
                 raise RMAuthError(
-                    "RM login limit hit (max 10 AuthorizeUser logins per day). "
-                    "Do not retry in a loop; the limit resets the next day.",
+                    "RM login limit hit (Rent Manager allows 10 logins at once; a slot frees when an "
+                    f"existing login expires). Pausing new logins for {int(LIMIT_COOLDOWN_SECONDS)} s. "
+                    "Do not retry in a loop.",
                     status=r.status_code,
                     body=msg,
                 )
@@ -380,6 +420,7 @@ class RMClient:
             )
         self._token = token
         self._write_cache(token)
+        _record_login_granted()
         return token
 
     def _token_after_auth_failure(self, used_token: str | None) -> str:
@@ -462,7 +503,7 @@ class RMClient:
         4) If the retry fails, raise. Do not log in again.
 
         allow_reauth=False reports an auth failure without calling AuthorizeUser.
-        Status checks use that so they cannot spend a daily login.
+        Status checks use that so they cannot spend a login.
 
         JSON body uses json_body. Multipart uploads use data + files
         (do not set Content-Type manually; requests adds the boundary).
@@ -679,10 +720,14 @@ class RMClient:
         notes = [
             "Cached token is reused until Rent Manager rejects it. This client does not expire tokens on a timer.",
             "On auth failure, log in once and retry that call once. Never loop logins.",
-            "Rent Manager allows about 10 logins (POST /Authentication/AuthorizeUser) per day.",
+            "Rent Manager allows about 10 simultaneous logins (POST /Authentication/AuthorizeUser). This client sets no login limit of its own.",
             "Rent Manager may expire a token after 24 hours or about 15 minutes idle; the server decides.",
             "Do not send partner token after AuthorizeUser",
         ]
+        extra = {
+            "logins_granted_today_utc": logins_granted_today(),
+            "login_cooldown_seconds_left": round(limit_cooldown_seconds_left()),
+        }
         if not token:
             return {
                 "ok": False,
@@ -693,6 +738,7 @@ class RMClient:
                 "token_length": 0,
                 "error": "No cached token. This check does not log in.",
                 "notes": notes,
+                **extra,
             }
         return {
             "ok": True,
@@ -703,4 +749,5 @@ class RMClient:
             "token_length": len(token),
             "error": None,
             "notes": notes,
+            **extra,
         }

@@ -24,7 +24,6 @@ Grok Bot connector --HTTPS + CF-Access-Client-Id/Secret--> Cloudflare Access (Se
 | `RM_MCP_MAX_BODY_BYTES` | `4194304` | Request size cap |
 | `RM_MCP_DEV_AUTH_BYPASS` | — | `1` skips Access, **only** if the host is loopback and only for loopback clients. Tests and local dev only |
 | `RM_TOKEN_CACHE` | `/tmp/rm_mcp_token.json` | Use `/var/lib/rm-mcp/token.json` on the VPS |
-| `RM_MAX_LOGINS_PER_DAY` | `8` | Local cap on `AuthorizeUser` (UTC day, capped at 10). While Lucy still logs in from the rig, set **4** on the VPS so the two together stay under RM's 10 |
 | `RM_WRITE_AUDIT_LOG` | `~/.local/share/rm-mcp/write_audit.jsonl` | Use `/var/lib/rm-mcp/write_audit.jsonl` |
 | `RM_API_BASE`, `RM_USERNAME`, `RM_PASSWORD` | — | Via systemd `LoadCredential=` / a root-owned 0600 env file. Never in the repo |
 
@@ -34,7 +33,7 @@ The server refuses to start in remote mode without the Access settings, unless t
 - **Withheld entirely** (not registered): vendor bills/GL, credit-card transactions, checks/banks (16 tools), and the 4 tools that read a `file_path` on the server's disk (`rm_upload_unit_image`, `rm_upload_history_attachment`, `rm_attach_vendor_file`, `rm_attach_work_order_photo`). Otherwise a remote caller could upload any server file, credentials included, to RM. A content-upload variant is a follow-up.
 - **Kept, with every guardrail unchanged:** reads, plus guarded writes (`rm_create_charge` since 2026-12-14, `rm_create_work_order`, `rm_update_work_order`, `rm_link_work_order`, `rm_create_task`, `rm_add_note`, `rm_update_unit_udf`). Guardrails: `dry_run=true` default, `approved_by` and `requested_by` for live, a hard block on closing any work order (`close_guard.py`), `Via Lucy: requested by X, approved by Y` written onto the RM record, explicit durable `idempotency_key`, and a write audit log written before the send. No delete tools exist.
 - **Tool deadline:** a call over the timeout returns `ToolTimeout`. The worker may still finish. For writes, retry only with the **same** idempotency key.
-- **One token cache:** one service process and one `RM_TOKEN_CACHE`. The existing flock means a login happens at most once across workers, and the login budget refuses a login before it's sent.
+- **One token cache:** one service process and one `RM_TOKEN_CACHE`. The existing flock means a login happens at most once across workers, and the login count (information only, beside the cache as `<cache>.logins.json`) never refuses a login. There is **no local login cap**: `RM_MAX_LOGINS_PER_DAY` is gone and ignored if still set, so remove it from `/etc/rm-mcp/env` on the VPS. Rent Manager allows 10 simultaneous logins. If RM says it reached that limit ("maximum number of times"), no process asks for another key for 60 s, then RM decides again.
 
 ## VPS sketch (for the deploy PR, not done)
 - User `rmmcp`, venv in `/opt/rm-mcp`, state in `/var/lib/rm-mcp` (0700).
